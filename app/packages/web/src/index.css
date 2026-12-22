@@ -1089,6 +1089,19 @@ h1 {
     font-size: 27px;
   }
 }
+@media (max-width: 400px) {
+  .site-header {
+    padding-inline: 14px;
+    gap: 8px;
+  }
+  .wordmark {
+    font-size: 21px;
+    letter-spacing: -1.2px;
+  }
+  .header-actions {
+    gap: 7px;
+  }
+}
 @media (max-width: 360px) {
   .mini-avatar {
     display: none;

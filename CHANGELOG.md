@@ -12,6 +12,11 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es/1.0.0/).
 - Motor de truco v1 jugable contra la CPU, con baraja dual (E3, edcc9ab).
 - Identidad (invitados, cuentas, admin con MFA) y multijugador online con motor autoritativo (E2+E4, 5e2bccf).
 - Microcopy de producción y healthcheck para Coolify (14075e4, 29a3dd8).
+- Baraja «Moderna» ilustrada, por defecto; la clásica (PNG sin licencia verificada) queda solo en desarrollo.
+
+### Cambiado
+
+- El nombre visible pasa de Truquito a **Truquemos**; los identificadores internos no cambian.
 
 ## [1.1.0] - 2026-08-02
 

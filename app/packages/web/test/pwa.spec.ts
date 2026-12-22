@@ -11,8 +11,8 @@ test('el documento enlaza un manifest válido e íconos', async ({
   const res = await request.get('/manifest.webmanifest');
   expect(res.ok()).toBe(true);
   const m = await res.json();
-  expect(m.name).toBe('Truquito');
-  expect(m.short_name).toBe('Truquito');
+  expect(m.name).toBe('Truquemos');
+  expect(m.short_name).toBe('Truquemos');
   expect(m.start_url).toBe('/');
   expect(m.display).toBe('standalone');
   expect(m.lang).toBe('es');
@@ -27,6 +27,22 @@ test('el documento enlaza un manifest válido e íconos', async ({
     .locator('link[rel="apple-touch-icon"]')
     .getAttribute('href');
   expect((await request.get(apple!)).ok()).toBe(true);
+});
+
+test('el nombre visible es Truquemos', async ({ page }) => {
+  await page.goto('/');
+  await expect(page).toHaveTitle(/Truquemos/);
+  await expect(
+    page.getByRole('link', { name: 'Truquemos, inicio' }),
+  ).toContainText('truquemos.');
+  // El encabezado entra en el ancho del teléfono. Se compara con el viewport
+  // configurado: en móvil window.innerWidth crece con el contenido.
+  const help = await page
+    .getByRole('button', { name: 'Cómo jugar' })
+    .boundingBox();
+  expect(help!.x + help!.width).toBeLessThanOrEqual(
+    page.viewportSize()!.width - 8,
+  );
 });
 
 test('sw.js existe y no intercepta API ni sockets', async ({ request }) => {

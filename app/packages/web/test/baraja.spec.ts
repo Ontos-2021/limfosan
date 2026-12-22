@@ -52,10 +52,8 @@ test('por defecto se juega con la baraja moderna', async ({
     }
   }
   expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= window.innerWidth,
-    ),
-  ).toBe(true);
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(page.viewportSize()!.width);
 });
 
 test('el botón alterna a la baraja propia y la preferencia persiste', async ({

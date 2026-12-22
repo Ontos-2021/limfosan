@@ -55,17 +55,15 @@ cartas y lo público, igual que vos. Cada partida usa `?seed=N` (reproducible).
   por enlace (`/?mesa=ABC123`), motor autoritativo en servidor, persistencia
   Postgres, reconexión con gracia, timers, revancha y admin con MFA.
   Operación: ver `docs/runbook-beta.md`.
-- La marca es **Truquito**. Los PNG de la baraja clásica **no tienen
-  licencia verificada**: su uso está autorizado solo para evaluación local
-  (ver `packages/web/public/cards/README.md`); antes de abrir a usuarios
-  externos hay que verificar licencias o usar solo la baraja propia.
+- La marca es **Truquemos**. Los PNG de la baraja clásica **no tienen
+  licencia verificada**: solo existen en desarrollo y el build de producción
+  no los publica (ver `packages/web/public/cards/README.md`).
 
-**Baraja dual:** el jugador elige entre "Clásica" (los PNG heredados, 36 cartas,
-con los cuatro dieces dibujados como SVG propio como reserva) y "Propia" (SVG
-paramétrico original, 40 cartas). El toggle está en el encabezado y la
-preferencia se guarda en el navegador. Los PNG **no tienen licencia verificada**:
-su uso está autorizado solo para evaluación local (ver
-`packages/web/public/cards/README.md`).
+**Barajas:** por defecto se juega con la "Moderna" (ases, figuras y dorso
+ilustrados, propiedad de MMJ; del 2 al 7, SVG propio). El botón del encabezado
+alterna con la "Propia" (SVG paramétrico, 40 cartas) y la preferencia se guarda
+en el navegador. En desarrollo el botón suma la "Clásica" (PNG heredados, 36
+cartas; los dieces usan el SVG propio).
 
 Pruebas de interfaz (desde `app/`):
 

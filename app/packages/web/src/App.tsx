@@ -151,7 +151,7 @@ function LegalScreen({
     <main className="game-layout">
       <section className="game-column" aria-label={title}>
         <div className="lobby-card">
-          <span className="eyebrow">TRUQUITO</span>
+          <span className="eyebrow">TRUQUEMOS</span>
           <h1>{title}</h1>
           {children}
           <div className="callout-actions">
@@ -169,8 +169,8 @@ function Terminos() {
   return (
     <LegalScreen title="Términos">
       <p>
-        Truquito es truco argentino 1 vs. 1: contra la CPU en este dispositivo o
-        en línea con un amigo por enlace privado.
+        Truquemos es truco argentino 1 vs. 1: contra la CPU en este dispositivo
+        o en línea con un amigo por enlace privado.
       </p>
       <p>Sin apuestas ni premios. Sin chat libre: solo saludos predefinidos.</p>
       <p>
@@ -267,11 +267,11 @@ function Shell() {
     <SkinProvider value={skin}>
       <div className="app-shell">
         <header className="site-header">
-          <a className="wordmark" href="/" aria-label="Truquito, inicio">
+          <a className="wordmark" href="/" aria-label="Truquemos, inicio">
             <span className="brand-mark" aria-hidden="true">
               t.
             </span>
-            truquito<span className="brand-period">.</span>
+            truquemos<span className="brand-period">.</span>
           </a>
           <span className="header-tagline">Las cartas nos juntan.</span>
           <div className="header-actions">
@@ -340,7 +340,7 @@ function Shell() {
           onClose={() => setHelpOpen(false)}
         >
           <div className="sheet-header">
-            <span className="eyebrow">TRUQUITO / TRUCO</span>
+            <span className="eyebrow">TRUQUEMOS / TRUCO</span>
             <button
               className="icon-button"
               aria-label="Cerrar"
@@ -366,7 +366,7 @@ function Shell() {
           onClose={() => setAccountOpen(false)}
         >
           <div className="sheet-header">
-            <span className="eyebrow">TRUQUITO / CUENTA</span>
+            <span className="eyebrow">TRUQUEMOS / CUENTA</span>
             <button
               className="icon-button"
               aria-label="Cerrar"

@@ -17,7 +17,7 @@
 | `REQUIRE_INVITE` | no | `true` (beta cerrada: registro solo con código) |
 | `ADMIN_EMAIL` | sí (bootstrap) | email del admin inicial |
 | `ADMIN_BOOTSTRAP_CODE` | sí (bootstrap) | código de un solo uso, ej. `BETA-ADMIN-1X` (rotar/quitar tras usar) |
-| `EMAIL_FROM` | no | `Mesa <hola@tudominio>` |
+| `EMAIL_FROM` | no | `Truquemos <hola@tudominio>` |
 | `RESEND_API_KEY` | no | si falta, los emails solo se registran en logs (¡verificación imposible!) |
 | `TURN_PLAY_SECONDS` | no | `60` |
 | `TURN_RESPOND_SECONDS` | no | `30` |

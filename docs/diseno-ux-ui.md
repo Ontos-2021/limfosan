@@ -83,24 +83,23 @@ Cambiar de escenario debe restablecer selecciones y mensajes transitorios incomp
 - Gestionar el foco al abrir y cerrar paneles o diálogos, permitiendo cerrarlos con teclado y volver al control de origen.
 - Respetar `prefers-reduced-motion`: eliminar desplazamientos y animaciones no esenciales. Ninguna interacción debe depender de una animación para entenderse o completarse.
 
-## Baraja dual: clásica (PNG heredados) y propia (SVG)
+## Barajas: moderna, propia y clásica
 
-Desde el 2026-09-06 conviven dos barajas con un toggle en el encabezado
-("Clásica" / "Propia"; la preferencia se guarda en `localStorage`):
+El botón del encabezado cambia de baraja y la preferencia se guarda en
+`localStorage`:
 
+- **Moderna (por defecto):** ases, figuras y dorso ilustrados, propiedad de MMJ.
+  La ilustración no trae número: `CardSvg` dibuja encima los índices de esquina.
+  Del 2 al 7 usa el SVG propio.
 - **Propia (SVG):** diseño paramétrico original en `app/packages/web/src/deck.tsx`,
-  las 40 cartas, sin imágenes de terceros. Es la reserva obligatoria de los
-  dieces y una alternativa estética completa.
-- **Clásica (PNG heredados):** restaurada por decisión explícita del propietario
-  para la evaluación local. Cubre 36 cartas; **los cuatro dieces no existen en
-  ese set y siempre se dibujan con el SVG propio** (fallback transparente en
-  `CardFace`).
+  las 40 cartas, sin imágenes de terceros.
+- **Clásica (PNG heredados):** **solo en desarrollo**. Cubre 36 cartas; los
+  cuatro dieces se dibujan con el SVG propio.
 
-**Estado de derechos de los PNG:** sin verificar. La autorización del dueño
-cubre el uso local; no habilita despliegues con usuarios externos ni afirma
-titularidad. Antes de publicar: verificar licencias de cada PNG o dejar la
-clásica deshabilitada. Detalle en `app/packages/web/public/cards/README.md`.
-El prototipo original permanece intacto en `TallerAyDS/`.
+**Estado de derechos de los PNG:** sin verificar. Por eso la clásica no aparece
+en producción: ni en el botón, ni como preferencia guardada, ni sus archivos en
+el build. Detalle en `app/packages/web/public/cards/README.md`. El prototipo
+original permanece intacto en `TallerAyDS/`.
 
 ## Integración futura y privacidad
 

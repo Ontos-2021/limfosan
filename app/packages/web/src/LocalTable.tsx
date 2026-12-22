@@ -522,7 +522,7 @@ export default function LocalTable({
         onClose={() => setPanel(null)}
       >
         <div className="sheet-header">
-          <span className="eyebrow">TRUQUITO / TRUCO</span>
+          <span className="eyebrow">TRUQUEMOS / TRUCO</span>
           <button
             className="icon-button"
             aria-label="Cerrar"
