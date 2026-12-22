@@ -11,6 +11,7 @@ import { adminRoutes } from './routes/admin.js';
 import { authRoutes } from './routes/auth.js';
 import { reportsRoutes } from './routes/reports.js';
 import { tablesRoutes } from './routes/tables.js';
+import { cacheControlFor } from './static-cache.js';
 
 export interface AppDeps {
   db: DbHandle;
@@ -91,8 +92,17 @@ export function createApp(config: AppConfig, deps: AppDeps): Express {
     '../../web/dist',
   );
   if (existsSync(webDist)) {
-    app.use(express.static(webDist, { maxAge: '1h', index: false }));
+    app.use(
+      express.static(webDist, {
+        index: false,
+        cacheControl: false,
+        setHeaders: (res, filePath) => {
+          res.setHeader('Cache-Control', cacheControlFor(filePath));
+        },
+      }),
+    );
     app.get(/^\/(?!api\/).*/, (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(webDist, 'index.html'));
     });
   }
