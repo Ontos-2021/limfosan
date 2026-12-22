@@ -4,6 +4,15 @@ Todos los cambios relevantes de este proyecto se documentan en este archivo.
 
 El formato se basa en [Keep a Changelog](https://keepachangelog.com/es/1.0.0/).
 
+## [Sin publicar]
+
+### Añadido
+
+- Truquito (`app/`): reglamento v1 y scaffold del monorepo (E0+E1, 6fee501).
+- Motor de truco v1 jugable contra la CPU, con baraja dual (E3, edcc9ab).
+- Identidad (invitados, cuentas, admin con MFA) y multijugador online con motor autoritativo (E2+E4, 5e2bccf).
+- Microcopy de producción y healthcheck para Coolify (14075e4, 29a3dd8).
+
 ## [1.1.0] - 2026-08-02
 
 ### Corregido
