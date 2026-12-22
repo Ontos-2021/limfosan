@@ -52,5 +52,19 @@ export default defineConfig({
         E2E_BACKEND: 'http://127.0.0.1:3210',
       } as Record<string, string>,
     },
+    {
+      // Build de producción para produccion.spec.ts. NODE_ENV explícito: con
+      // otro valor (CI usa "test") Vite compilaría con import.meta.env.DEV.
+      command:
+        'npm run build && npm run preview -- --host 127.0.0.1 --port 5179 --strictPort',
+      url: 'http://127.0.0.1:5179',
+      reuseExistingServer: false,
+      timeout: 120000,
+      env: {
+        ...process.env,
+        NODE_ENV: 'production',
+        E2E_BACKEND: 'http://127.0.0.1:3210',
+      } as Record<string, string>,
+    },
   ],
 });

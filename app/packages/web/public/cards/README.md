@@ -1,20 +1,24 @@
-# Barajas (clásica y propia)
+# Barajas (moderna, propia y clásica)
 
-Hay dos barajas disponibles; el jugador elige con el botón del encabezado
-("Clásica" / "Propia") y la preferencia se guarda en su navegador.
+El jugador elige con el botón del encabezado y la preferencia se guarda en su
+navegador.
 
-- **Clásica (por defecto):** los PNG heredados de `TallerAyDS/public/images/`,
-  restaurados en esta carpeta por decisión explícita del propietario (2026-09-06).
-  Son **36 cartas: faltan los dieces**; esos cuatro 10 se dibujan con el SVG
-  propio como reserva.
-- **Propia:** el SVG paramétrico original de `src/deck.tsx`, las 40 cartas.
+| Baraja      | Archivos                       | Derechos                   | Disponible           |
+| ----------- | ------------------------------ | -------------------------- | -------------------- |
+| **Moderna** | `moderna/*.webp` (16 + dorso)  | Propiedad de MMJ           | Siempre, por defecto |
+| **Propia**  | ninguno: SVG de `src/deck.tsx` | Original del proyecto      | Siempre              |
+| **Clásica** | `*.png` de esta carpeta (36)   | **Licencia no verificada** | Solo en desarrollo   |
 
-**Estado de derechos:** la procedencia y licencia comercial de los PNG **no
-están verificadas**. El propietario autorizó su uso para la evaluación local;
-esa autorización no habilita despliegues con usuarios externos (incluida beta
-cerrada) ni afirma titularidad. Antes de publicar: verificar licencias o
-limitar la baraja clásica. No se copian los fondos fotográficos ni las marcas
-del prototipo original.
+- **Moderna:** arte ilustrado generado con IA para los 4 ases, las 12 figuras
+  (10, 11 y 12) y el dorso. Las imágenes no traen número: `CardSvg` dibuja los
+  índices de esquina encima. Del 2 al 7 se usa el SVG propio.
+- **Propia:** el SVG paramétrico original, las 40 cartas.
+- **Clásica:** los PNG heredados de `TallerAyDS/public/images/`. Son 36 cartas:
+  faltan los dieces, que se dibujan con el SVG propio.
 
-Si se encarga arte clásico final, debe respetar la caja visual y la API de
-`CardFace` (`src/Card.tsx`); el motor y las pruebas no cambian.
+**La clásica no se publica.** La procedencia y licencia comercial de los PNG no
+están verificadas; el propietario autorizó su uso solo para evaluación local
+(2026-09-06). En producción no aparece en el botón, una preferencia guardada
+`png` pasa a moderna (`src/skin.tsx`) y el build borra los PNG de `dist/cards/`
+(`vite.config.ts`). `test/produccion.spec.ts` lo verifica. Para publicarla,
+primero hay que verificar las licencias.

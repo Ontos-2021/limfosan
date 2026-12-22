@@ -6,8 +6,14 @@ import { createContext, useContext, type ReactNode } from 'react';
  */
 export type Skin = 'moderna' | 'svg' | 'png';
 
-/** Orden en que el botón del encabezado recorre las barajas. */
-const SKINS: readonly Skin[] = ['moderna', 'svg', 'png'];
+/**
+ * Barajas disponibles, en el orden en que las recorre el botón del encabezado.
+ * La clásica no tiene licencia verificada: solo existe en desarrollo (el build
+ * tampoco publica sus archivos, ver vite.config.ts).
+ */
+const SKINS: readonly Skin[] = import.meta.env.DEV
+  ? ['moderna', 'svg', 'png']
+  : ['moderna', 'svg'];
 
 export const SKIN_LABELS: Record<Skin, string> = {
   moderna: 'Moderna',
