@@ -4,7 +4,14 @@ import Lobby from './Lobby';
 import LocalTable from './LocalTable';
 import OnlineTable from './OnlineTable';
 import { useSession, SessionProvider } from './session';
-import { SKIN_STORAGE_KEY, SkinProvider, type Skin } from './skin';
+import {
+  SKIN_LABELS,
+  SKIN_STORAGE_KEY,
+  SkinProvider,
+  nextSkin,
+  parseSkin,
+  type Skin,
+} from './skin';
 import { HelpContent } from './table-ui';
 import { ToastProvider } from './toasts';
 
@@ -210,7 +217,7 @@ function Shell() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
   const [skin, setSkin] = useState<Skin>(() =>
-    localStorage.getItem(SKIN_STORAGE_KEY) === 'svg' ? 'svg' : 'png',
+    parseSkin(localStorage.getItem(SKIN_STORAGE_KEY)),
   );
   const helpDialog = useRef<HTMLDialogElement>(null);
   const accountDialog = useRef<HTMLDialogElement>(null);
@@ -270,14 +277,10 @@ function Shell() {
           <div className="header-actions">
             <button
               className="skin-toggle"
-              aria-label={
-                skin === 'png'
-                  ? 'Baraja clásica. Cambiar a la baraja propia'
-                  : 'Baraja propia. Cambiar a la baraja clásica'
-              }
-              onClick={() => setSkin(skin === 'png' ? 'svg' : 'png')}
+              aria-label={`Baraja ${SKIN_LABELS[skin].toLowerCase()}. Cambiar a la baraja ${SKIN_LABELS[nextSkin(skin)].toLowerCase()}`}
+              onClick={() => setSkin(nextSkin(skin))}
             >
-              {skin === 'png' ? 'Clásica' : 'Propia'}
+              {SKIN_LABELS[skin]}
             </button>
             <button
               className="avatar-button"

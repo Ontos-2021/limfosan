@@ -218,31 +218,33 @@ test('ayuda, teclado y mazo real con confirmación', async ({ page }) => {
   await expect(selects(page)).toHaveCount(3);
 });
 
-test('baraja: clásica por defecto, SVG en los dieces y propia alternable', async ({
+test('baraja: en desarrollo el botón recorre moderna, propia y clásica', async ({
   page,
 }) => {
   // Con ?seed=5 la mano es 1-oro, 10-basto y 12-basto: el PNG heredado
-  // no tiene dieces, así que el 10 se dibuja con el SVG propio.
+  // no tiene dieces, así que en la clásica el 10 se dibuja con el SVG propio.
   await page.goto('/?seed=5');
-  await expect(page.getByRole('button', { name: /Seleccionar/ })).toHaveCount(
-    3,
-  );
-  await expect(page.locator('.hand-cards img.card-face')).toHaveCount(2);
-  await expect(page.locator('.hand-cards svg.card-face')).toHaveCount(1);
-  await expect(
-    page.getByLabel('Baraja clásica. Cambiar a la baraja propia'),
-  ).toBeVisible();
+  await expect(selects(page)).toHaveCount(3);
+  await expect(page.locator('.hand-cards svg.card-face image')).toHaveCount(3);
 
-  await page.getByRole('button', { name: /Baraja clásica/ }).click();
+  await page
+    .getByRole('button', { name: 'Baraja moderna. Cambiar a la baraja propia' })
+    .click();
   await expect(page.locator('.hand-cards svg.card-face')).toHaveCount(3);
-  await expect(page.locator('.hand-cards img.card-face')).toHaveCount(0);
-  await expect(
-    page.getByLabel('Baraja propia. Cambiar a la baraja clásica'),
-  ).toBeVisible();
+  await expect(page.locator('.hand-cards svg.card-face image')).toHaveCount(0);
 
-  await page.getByRole('button', { name: /Baraja propia/ }).click();
+  await page
+    .getByRole('button', { name: 'Baraja propia. Cambiar a la baraja clásica' })
+    .click();
   await expect(page.locator('.hand-cards img.card-face')).toHaveCount(2);
   await expect(page.locator('.hand-cards svg.card-face')).toHaveCount(1);
+
+  await page
+    .getByRole('button', {
+      name: 'Baraja clásica. Cambiar a la baraja moderna',
+    })
+    .click();
+  await expect(page.locator('.hand-cards svg.card-face image')).toHaveCount(3);
 });
 
 test('movimiento reducido y fallo de health no bloquean el juego', async ({

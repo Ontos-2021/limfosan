@@ -53,10 +53,20 @@ export function CardFace({ card }: { card: DemoCard }) {
       />
     );
   }
-  return <CardSvg suit={card.suit} rank={card.rank} label={card.label} />;
+  // La baraja moderna ilustra ases y figuras; del 2 al 7 usa el SVG propio.
+  const art =
+    skin === 'moderna' && (card.rank === 1 || card.rank >= 10)
+      ? `/cards/moderna/${card.id}.webp`
+      : undefined;
+  return (
+    <CardSvg suit={card.suit} rank={card.rank} label={card.label} art={art} />
+  );
 }
 
 export function CardBack() {
+  if (useSkin() === 'moderna') {
+    return <span className="card-back card-back-moderna" aria-hidden="true" />;
+  }
   return (
     <span className="card-back" aria-hidden="true">
       <span className="card-back-mark">M</span>

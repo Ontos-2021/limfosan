@@ -330,6 +330,9 @@ h1 {
   place-items: center;
   box-shadow: 0 3px 6px #071c2440;
 }
+.card-back-moderna {
+  background: #1b4b3a url('/cards/moderna/dorso.webp') center / cover;
+}
 .card-back + .card-back {
   margin-left: -12px;
 }

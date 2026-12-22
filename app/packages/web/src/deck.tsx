@@ -2,8 +2,8 @@
  * Baraja española propia en SVG (40 cartas, reglamento v1 §1–§2).
  *
  * Diseño paramétrico y 100% original: sin imágenes heredadas, sin derechos
- * de terceros. Mantiene la API visual (misma caja y proporción) para que un
- * futuro arte encargado pueda reemplazarla sin tocar el juego.
+ * de terceros. Con `art`, la misma caja muestra una ilustración en lugar del
+ * dibujo paramétrico y conserva los índices de esquina.
  */
 import type { Rank, Suit } from '@limfosan/juego-truco';
 
@@ -163,10 +163,6 @@ function CornerIndex({ suit, rank }: { suit: Suit; rank: Rank }) {
           <SuitGlyph suit={suit} />
         </g>
       </g>
-      {/* marca de agua del palo, solo decorativa */}
-      <g transform="translate(100 262) scale(0.5)" opacity="0.28">
-        <SuitGlyph suit={suit} />
-      </g>
     </g>
   );
 }
@@ -206,10 +202,13 @@ export function CardSvg({
   suit,
   rank,
   label,
+  art,
 }: {
   suit: Suit;
   rank: Rank;
   label: string;
+  /** URL de una ilustración sin número; reemplaza el dibujo central. */
+  art?: string | undefined;
 }) {
   const pips = PIPS[rank];
   return (
@@ -240,8 +239,31 @@ export function CardSvg({
         stroke="#e7e1cd"
         strokeWidth="1.5"
       />
+      {art !== undefined && (
+        <image
+          href={art}
+          x="22"
+          y="30"
+          width="156"
+          height="240"
+          preserveAspectRatio="xMidYMid slice"
+        />
+      )}
+      {art !== undefined && (
+        /* papel detrás de los índices: la ilustración no los tapa */
+        <g fill="#fffdf6">
+          <rect x="14" y="14" width="33" height="70" rx="8" />
+          <rect x="153" y="216" width="33" height="70" rx="8" />
+        </g>
+      )}
       <CornerIndex suit={suit} rank={rank} />
-      {pips !== undefined ? (
+      {art === undefined && (
+        /* marca de agua del palo, solo decorativa */
+        <g transform="translate(100 262) scale(0.5)" opacity="0.28">
+          <SuitGlyph suit={suit} />
+        </g>
+      )}
+      {art !== undefined ? null : pips !== undefined ? (
         <g>
           {pips.map(([x, y, scale], index) => (
             <g key={index} transform={`translate(${x} ${y}) scale(${scale})`}>
