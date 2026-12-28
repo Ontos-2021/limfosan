@@ -6,35 +6,29 @@ import type {
 
 export type MesaSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
-let socket: MesaSocket | null = null;
-
-/** Singleton del socket (una sola conexión por pestaña). */
-export function getSocket(): MesaSocket {
-  if (!socket) {
-    socket = io({
-      path: '/socket.io/',
-      autoConnect: false,
-      reconnection: true,
-      reconnectionDelay: 800,
-      reconnectionDelayMax: 8000,
-      timeout: 12000,
-    });
-  }
-  return socket;
+/** Cada pantalla posee su conexión y sus confirmaciones. */
+export function createSocket(): MesaSocket {
+  return io({
+    path: '/socket.io/',
+    autoConnect: false,
+    reconnection: true,
+    reconnectionDelay: 800,
+    reconnectionDelayMax: 8000,
+    timeout: 12000,
+  });
 }
 
-/** Emit con ack y timeout propio (los acks del servidor siempre responden). */
+/** El timeout de Socket.IO limpia la confirmación pendiente al cortar. */
 export function emitAck<T>(
   sock: MesaSocket,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  ...args: any[]
+  event: string,
+  ...args: unknown[]
 ): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('timeout')), 15000);
-    const emit = sock.emit.bind(sock) as (...call: unknown[]) => unknown;
-    emit(...args, (res: T) => {
-      clearTimeout(timer);
-      resolve(res);
-    });
-  });
+  if (!sock.connected) return Promise.reject(new Error('Sin conexión.'));
+  const timed = sock.timeout(5000);
+  const emit = timed.emitWithAck.bind(timed) as (
+    event: string,
+    ...args: unknown[]
+  ) => Promise<T>;
+  return emit(event, ...args);
 }

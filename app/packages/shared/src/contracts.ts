@@ -136,3 +136,55 @@ export const GreetingSchema = z.object({
 });
 
 export type Greeting = (typeof GREETINGS)[number];
+
+export const TeamSchema = z.enum(['A', 'B']);
+export const TeamCapacitySchema = z.union([z.literal(4), z.literal(6)]);
+export const CreateTableSchema = z.union([
+  z.object({ capacity: z.literal(2).default(2) }).strict(),
+  z.object({ capacity: TeamCapacitySchema, side: TeamSchema }).strict(),
+]);
+
+export const JoinTableSchema = z
+  .object({
+    code: TableCodeSchema,
+    v: z.union([z.literal(1), z.literal(2)]).optional(),
+    side: TeamSchema.optional(),
+  })
+  .strict();
+
+export const ChangeTeamSchema = z
+  .object({
+    code: TableCodeSchema,
+    side: TeamSchema,
+  })
+  .strict();
+
+export const TeamActionSchema = z.union([
+  EngineActionSchema.refine(
+    (action): action is Exclude<EngineActionInput, { type: 'mazo' }> =>
+      action.type !== 'mazo',
+  ),
+  z.discriminatedUnion('type', [
+    z.object({ type: z.literal('mazo'), confirmed: z.literal(true) }).strict(),
+    z.object({ type: z.literal('quieroRetruco') }).strict(),
+    z.object({ type: z.literal('quieroValeCuatro') }).strict(),
+  ]),
+]);
+
+export const TeamCommandSchema = z
+  .object({
+    v: z.literal(2),
+    code: TableCodeSchema,
+    expectedSeq: z.number().int().nonnegative().max(2_147_483_647),
+    commandId: z
+      .string()
+      .uuid()
+      .transform((id) => id.toLowerCase()),
+    action: TeamActionSchema,
+  })
+  .strict();
+
+export type CreateTableInput = z.infer<typeof CreateTableSchema>;
+export type JoinTableInput = z.infer<typeof JoinTableSchema>;
+export type ChangeTeamInput = z.infer<typeof ChangeTeamSchema>;
+export type TeamCommandInput = z.infer<typeof TeamCommandSchema>;

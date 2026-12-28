@@ -1,10 +1,6 @@
 import { defineConfig, devices } from '@playwright/test';
 
-// Los tests online usan una BD propia (truco_e2e), creada por el backend
-// al arrancar con DB_AUTOCREATE=1. No interfiere con vitest ni con dev.
-const baseDatabaseUrl =
-  process.env['DATABASE_URL'] ?? 'postgres://truco:truco@127.0.0.1:5433/truco';
-const e2eDatabaseUrl = baseDatabaseUrl.replace(/\/[^/]*$/, '/truco_e2e');
+import { e2eDatabaseUrl } from '../server/test/test-database.js';
 
 export default defineConfig({
   testDir: './test',
@@ -30,10 +26,10 @@ export default defineConfig({
       cwd: '../..',
       timeout: 120000,
       env: {
-        ...process.env,
         PORT: '3210',
         NODE_ENV: 'test',
-        DATABASE_URL: e2eDatabaseUrl,
+        DATABASE_URL: e2eDatabaseUrl(),
+        RESEND_API_KEY: '',
         DB_AUTOCREATE: '1',
         SESSION_SECRET: 'secreto-e2e-con-mas-de-32-caracteres-ok',
         APP_URL: 'http://127.0.0.1:5178',
@@ -48,7 +44,6 @@ export default defineConfig({
       reuseExistingServer: false,
       timeout: 120000,
       env: {
-        ...process.env,
         E2E_BACKEND: 'http://127.0.0.1:3210',
       } as Record<string, string>,
     },
@@ -61,7 +56,6 @@ export default defineConfig({
       reuseExistingServer: false,
       timeout: 120000,
       env: {
-        ...process.env,
         NODE_ENV: 'production',
         E2E_BACKEND: 'http://127.0.0.1:3210',
       } as Record<string, string>,

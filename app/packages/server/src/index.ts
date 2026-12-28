@@ -23,7 +23,7 @@ export interface BootedApp {
 /** Arranca DB (con migraciones), colas y manager. El HTTP lo arma index. */
 export async function bootDeps(
   config: AppConfig,
-): Promise<Omit<BootedApp, 'shutdown'> & { stopJobs: () => void }> {
+): Promise<Omit<BootedApp, 'shutdown'> & { stopJobs: () => Promise<void> }> {
   if (process.env['DB_AUTOCREATE'] === '1') {
     await ensureDatabase(config.databaseUrl);
   }
@@ -57,22 +57,18 @@ async function main(): Promise<void> {
     );
   });
 
-  // Cierre ordenado: deja de aceptar, avisa a los sockets, persiste
-  // (cada jugada ya está en Postgres) y cierra el pool.
+  // Avisa a los sockets y drena el trabajo pendiente antes de cerrar el pool.
   let closing = false;
   async function shutdown(signal: string): Promise<void> {
     if (closing) return;
     closing = true;
     console.log(JSON.stringify({ msg: 'cierre ordenado', signal }));
-    stopJobs();
-    manager.shutdown();
     try {
       rooms.io.emit('mesa:error', {
         code: 'reinicio',
         message: 'El servidor se está actualizando. Reconectando…',
       });
-      await rooms.close();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await Promise.all([rooms.close(), stopJobs()]);
       await closeDb(handle);
       process.exit(0);
     } catch (err) {

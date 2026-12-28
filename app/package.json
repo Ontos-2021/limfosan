@@ -10,6 +10,7 @@
     "build": "npm run build -w @limfosan/juego-truco && npm run build -w @limfosan/shared && npm run build -w @limfosan/web && npm run build -w @limfosan/server",
     "test": "npm run build -w @limfosan/juego-truco && npm run build -w @limfosan/shared && npm run test -w @limfosan/shared && npm run test -w @limfosan/juego-truco && npm run test -w @limfosan/server",
     "typecheck": "npm run typecheck --workspaces --if-present",
+    "load:teams": "node packages/server/scripts/team-load.mjs",
     "lint": "eslint packages/*/src packages/*/test",
     "format": "prettier --write .",
     "format:check": "prettier --check ."

@@ -29,7 +29,7 @@ function todayISO(): string {
 
 /** Suma 1 a la métrica del día (upsert atómico). */
 export async function bumpMetric(
-  db: DbHandle['db'],
+  db: Pick<DbHandle['db'], 'insert'>,
   kind: MetricKind,
 ): Promise<void> {
   const column = metricsDaily[COLUMNS[kind]];

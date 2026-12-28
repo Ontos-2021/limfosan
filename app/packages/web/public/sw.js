@@ -4,7 +4,13 @@
  * - /assets/* (hash de Vite): caché primero.
  * - NUNCA toca '/api/' ni '/socket.io/': sesión, partidas y sockets van siempre a la red.
  */
-const VERSION = 'truquito-v1';
+const VERSION = 'truquemos-v2';
+const MODERN = [
+  '/cards/moderna/dorso.webp',
+  ...['oro', 'copa', 'espada', 'basto'].flatMap((suit) =>
+    [1, 10, 11, 12].map((rank) => `/cards/moderna/${rank}-${suit}.webp`),
+  ),
+];
 const BYPASS = ['/api/', '/socket.io/'];
 
 // El index y los assets que referencia. La primera visita los carga antes de que
@@ -14,7 +20,7 @@ async function precache() {
   if (!res.ok) throw new Error(`No se pudo precachear /: ${res.status}`);
   const html = await res.clone().text();
   const cache = await caches.open(VERSION);
-  await cache.addAll(html.match(/\/assets\/[^"']+/g) ?? []);
+  await cache.addAll([...(html.match(/\/assets\/[^"']+/g) ?? []), ...MODERN]);
   await cache.put('/', res);
 }
 
@@ -52,7 +58,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (url.pathname.startsWith('/assets/')) {
+  if (url.pathname.startsWith('/assets/') || MODERN.includes(url.pathname)) {
     event.respondWith(
       caches.match(req).then(
         (hit) =>

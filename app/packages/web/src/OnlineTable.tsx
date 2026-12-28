@@ -7,8 +7,9 @@ import {
   other,
   type CardId,
 } from '@limfosan/juego-truco';
-import type { Action, MatchSnapshot, PlayerId } from '@limfosan/shared';
-import { api } from './api';
+import type { Action, OnlineTableMeta, PlayerId } from '@limfosan/shared';
+import { api, ApiError } from './api';
+import TeamTable from './TeamTable';
 import { CardBack } from './Card';
 import { useSession } from './session';
 import {
@@ -38,21 +39,84 @@ function setUrlMesa(code: string | null): void {
   window.history.replaceState(null, '', url);
 }
 
-/**
- * Mesas online montadas. En desarrollo, StrictMode monta-desmonta-monta
- * sincrónicamente: sin este conteo, el cleanup llamaría a leave() (con
- * disconnect) en medio del handshake y mataría la conexión real.
- */
-let mountedTables = 0;
-
-/** Mesa online: pinta snapshots del servidor; toda la lógica vive ahí. */
-export default function OnlineTable({
-  initialCode,
-  onExit,
-}: {
+interface TableProps {
   initialCode: string;
   onExit: () => void;
-}) {
+}
+
+export default function OnlineTable(props: TableProps) {
+  const { status, me } = useSession();
+  const [meta, setMeta] = useState<OnlineTableMeta | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const code = props.initialCode;
+  const userId = me?.id;
+  useEffect(() => {
+    if (status !== 'ready') return;
+    let active = true;
+    setError(null);
+    setMeta(null);
+    void api
+      .get<OnlineTableMeta>(`/api/mesas/${code}`)
+      .then((data) => {
+        if (active) setMeta(data);
+      })
+      .catch((err) => {
+        if (active)
+          setError(
+            err instanceof ApiError && err.status === 404
+              ? 'Esa mesa no existe.'
+              : err instanceof ApiError && err.status === 409
+                ? 'Esta mesa requiere otra versión. Recargá la página.'
+                : 'No pudimos consultar la mesa. Reintentá.',
+          );
+      });
+    return () => {
+      active = false;
+    };
+  }, [attempt, code, status, userId]);
+
+  if (meta && status === 'ready') {
+    if (meta.capacity === 2) return <DuelTable key={userId} {...props} />;
+    return <TeamTable key={userId} info={meta} onExit={props.onExit} />;
+  }
+  return (
+    <main className="online-lobby">
+      <div className="lobby-card">
+        <h1>
+          {error
+            ? 'No pudimos entrar'
+            : status === 'offline'
+              ? 'Sin conexión'
+              : 'Entrando…'}
+        </h1>
+        {error || status === 'offline' ? (
+          <p role="alert">
+            {error ?? 'Revisá tu conexión y recargá la página.'}
+          </p>
+        ) : (
+          <p role="status">Consultando la mesa {code}…</p>
+        )}
+        <div className="callout-actions">
+          <button className="button button-light" onClick={props.onExit}>
+            Volver
+          </button>
+          {error && (
+            <button
+              className="button button-primary"
+              onClick={() => setAttempt(attempt + 1)}
+            >
+              Reintentar
+            </button>
+          )}
+        </div>
+      </div>
+    </main>
+  );
+}
+
+/** Tablero del duelo. */
+function DuelTable({ initialCode, onExit }: TableProps) {
   const { me, status: sessionStatus } = useSession();
   const { push } = useToasts();
   const [selected, setSelected] = useState<CardId | null>(null);
@@ -69,6 +133,7 @@ export default function OnlineTable({
     push('¡Revancha aceptada! Entrando a la mesa nueva.');
     setSelected(null);
     setDismissedEnvidoSeq(-1);
+    setGreetingMine(false);
     setUrlMesa(newCode);
     onlineRef.current?.join(newCode);
   });
@@ -77,16 +142,7 @@ export default function OnlineTable({
 
   const code = online.code;
   useEffect(() => {
-    // Esperar a tener identidad (el invitado se crea solo al cargar).
-    if (sessionStatus !== 'ready') return;
-    mountedTables += 1;
-    online.join(initialCode);
-    return () => {
-      mountedTables -= 1;
-      setTimeout(() => {
-        if (mountedTables === 0) onlineRef.current?.leave();
-      }, 150);
-    };
+    if (sessionStatus === 'ready') online.join(initialCode);
   }, [initialCode, sessionStatus]);
 
   useEffect(() => {
@@ -105,7 +161,7 @@ export default function OnlineTable({
     return () => clearTimeout(timer);
   }, [greetingMine]);
 
-  const snap: MatchSnapshot | null = online.snapshot;
+  const snap = online.snapshot?.v === 1 ? online.snapshot : null;
   const mySeat: PlayerId = snap?.me.seat ?? 'p0';
   const rivalSeat: PlayerId = other(mySeat);
   const rival = snap?.seats.find((s) => s.seat === rivalSeat) ?? null;
@@ -155,7 +211,10 @@ export default function OnlineTable({
     );
   }
 
-  if (!snap || !code || online.connection === 'joining') {
+  if (
+    (!snap || !code || online.connection === 'joining') &&
+    online.connection !== 'error'
+  ) {
     return (
       <main className="game-layout">
         <section className="game-column" aria-label="Uniéndose a la mesa">
@@ -176,7 +235,7 @@ export default function OnlineTable({
     );
   }
 
-  if (online.connection === 'error') {
+  if (online.connection === 'error' || !snap || !code) {
     return (
       <main className="game-layout">
         <section className="game-column" aria-label="Error al unirse">
@@ -194,7 +253,7 @@ export default function OnlineTable({
               </button>
               <button
                 className="button button-primary"
-                onClick={() => online.join(code)}
+                onClick={() => online.join(code ?? initialCode)}
               >
                 Reintentar
               </button>
@@ -208,6 +267,7 @@ export default function OnlineTable({
   const acts = snap.allowed;
   const has = (type: Action['type']): boolean =>
     online.connection === 'connected' &&
+    !online.sending &&
     acts.some((action) => action.type === type);
   const pending = snap.hand.pending;
   const responderIsMe = pending !== null && pending.by !== mySeat;
@@ -274,6 +334,12 @@ export default function OnlineTable({
             ? 'Tu turno'
             : `Turno de ${rivalName}`;
 
+  const exit = () => {
+    void online.leave().then((ok) => {
+      if (ok) onExit();
+    });
+  };
+
   const shareUrl = `${window.location.origin}/?mesa=${code}`;
 
   function act(action: Action) {
@@ -323,7 +389,7 @@ export default function OnlineTable({
               <span className="eyebrow">EN LÍNEA · MESA {code}</span>
               <h1>Un buen truco.</h1>
             </div>
-            <button className="text-button scenario-button" onClick={onExit}>
+            <button className="text-button scenario-button" onClick={exit}>
               Salir <span aria-hidden="true">↗</span>
             </button>
           </div>
@@ -401,7 +467,7 @@ export default function OnlineTable({
                     partida arranca sola.
                   </p>
                   <div className="callout-actions">
-                    <button className="button button-light" onClick={onExit}>
+                    <button className="button button-light" onClick={exit}>
                       Cancelar
                     </button>
                     <button
@@ -509,7 +575,7 @@ export default function OnlineTable({
                     </button>
                   )}
                   <div className="callout-actions">
-                    <button className="button button-light" onClick={onExit}>
+                    <button className="button button-light" onClick={exit}>
                       Salir
                     </button>
                   </div>
@@ -632,7 +698,7 @@ export default function OnlineTable({
               Reportar un problema
             </button>
             <br />
-            <button className="text-button" onClick={onExit}>
+            <button className="text-button" onClick={exit}>
               ← Volver a jugar contra la CPU
             </button>
           </section>
@@ -723,8 +789,9 @@ export default function OnlineTable({
                 className="button button-primary"
                 onClick={() => {
                   setPanel(null);
-                  online.leave();
-                  onExit();
+                  void online.leave().then((ok) => {
+                    if (ok) onExit();
+                  });
                 }}
               >
                 Salir

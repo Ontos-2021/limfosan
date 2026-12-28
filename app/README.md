@@ -35,9 +35,10 @@ npm run dev -w @limfosan/web      # frontend Vite (puerto 5173, proxea /api y /s
 ```
 
 - Las migraciones (`packages/server/drizzle/`) corren solas al arrancar.
-- Tests de servidor: usan `TEST_DATABASE_URL` (default `truco_test` en el
-  compose) y la crean si falta. Requieren el compose levantado.
-- Tests web E2E: levantan backend + frontend solos (BD `truco_e2e`).
+- Tests de servidor: requieren `TEST_DATABASE_URL` explícita para `truco_test`
+  en un Postgres 16 local descartable.
+- Tests web E2E: requieren `DATABASE_URL` para esa instancia y levantan el
+  backend y el frontend con una base separada `truco_e2e`.
 - Primer admin: registrarse con `ADMIN_EMAIL` + `ADMIN_BOOTSTRAP_CODE`
   (un solo uso), luego enrollar TOTP vía API (ver `docs/runbook-beta.md`).
 
@@ -55,6 +56,8 @@ cartas y lo público, igual que vos. Cada partida usa `?seed=N` (reproducible).
   por enlace (`/?mesa=ABC123`), motor autoritativo en servidor, persistencia
   Postgres, reconexión con gracia, timers, revancha y admin con MFA.
   Operación: ver `docs/runbook-beta.md`.
+- **Parejas y tríos:** modalidad online con alta inicialmente apagada. Ver
+  [operación y pruebas de mesas por equipos](docs/equipos.md).
 - La marca es **Truquemos**. Los PNG de la baraja clásica **no tienen
   licencia verificada**: solo existen en desarrollo y el build de producción
   no los publica (ver `packages/web/public/cards/README.md`).

@@ -1,187 +1,255 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Action, Greeting, MatchSnapshot } from '@limfosan/shared';
-import { emitAck, getSocket } from './socket';
+import type {
+  Action,
+  ActionAck,
+  Greeting,
+  JoinResult,
+  OnlineSnapshot,
+  ServerToClientEvents,
+  Team,
+  TeamAction,
+  TeamCommandInput,
+} from '@limfosan/shared';
+import { createSocket, emitAck } from './socket';
 import { useToasts } from './toasts';
 
 export type OnlineConnection =
   'idle' | 'joining' | 'connected' | 'reconnecting' | 'error';
 
-export interface OnlineMatch {
-  code: string | null;
-  snapshot: MatchSnapshot | null;
-  connection: OnlineConnection;
-  error: string | null;
-  greeting: { from: string; text: string; at: number } | null;
-  join: (code: string) => void;
-  leave: () => void;
-  sendAction: (action: Action) => void;
-  voteRematch: () => void;
-  sendGreeting: (text: Greeting) => void;
+interface Entry {
+  code: string;
+  side?: Team;
+}
+interface Pending {
+  payload: { commandId: string; action: Action } | TeamCommandInput;
+  expected: number | null;
+  sent: boolean;
 }
 
-/**
- * Partida online contra una persona (E4).
- *
- * El servidor es autoritativo: este hook solo transporta comandos y pinta
- * snapshots. Cada gesto del usuario genera un commandId que se conserva
- * hasta su ack: si se cae la conexión en el medio, al volver se reenvía
- * el MISMO id y el servidor no duplica el efecto.
- */
-export function useOnlineMatch(
-  onRematchCode: (code: string) => void,
-): OnlineMatch {
+function commandId(): string {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, (value) =>
+    value.toString(16).padStart(2, '0'),
+  ).join('');
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20),
+  ].join('-');
+}
+
+export function useOnlineMatch(onRematchCode: (code: string) => void) {
+  const [socket] = useState(createSocket);
   const [code, setCode] = useState<string | null>(null);
-  const [snapshot, setSnapshot] = useState<MatchSnapshot | null>(null);
+  const [snapshot, setSnapshot] = useState<OnlineSnapshot | null>(null);
   const [connection, setConnection] = useState<OnlineConnection>('idle');
   const [error, setError] = useState<string | null>(null);
-  const [greeting, setGreeting] = useState<OnlineMatch['greeting']>(null);
-  const pending = useRef<{ commandId: string; action: Action } | null>(null);
-  const codeRef = useRef<string | null>(null);
-  /** true desde que el servidor confirma unirse hasta salir. */
-  const joinedRef = useRef(false);
+  const [greeting, setGreeting] = useState<{
+    from: string;
+    text: string;
+    at: number;
+  } | null>(null);
+  const [sending, setSending] = useState(false);
+  const entry = useRef<Entry | null>(null);
+  const latest = useRef<OnlineSnapshot | null>(null);
+  const pending = useRef<Pending | null>(null);
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
   const rematchCb = useRef(onRematchCode);
   rematchCb.current = onRematchCode;
   const { push } = useToasts();
 
-  const doJoin = useCallback((normalized: string) => {
-    emitAck<{ ok: boolean; error?: string; snapshot?: MatchSnapshot }>(
-      getSocket(),
-      'mesa:unirse',
-      { code: normalized },
-    )
-      .then((ack) => {
-        if (codeRef.current !== normalized) return;
-        if (ack.ok && ack.snapshot) {
-          joinedRef.current = true;
-          setSnapshot(ack.snapshot);
-          setConnection('connected');
-        } else {
-          setError(ack.error ?? 'No se pudo unir a la mesa.');
-          setConnection('error');
-        }
-      })
-      .catch(() => {
-        if (codeRef.current !== normalized) return;
-        setError('Sin respuesta del servidor. Reintentá.');
-        setConnection('error');
-      });
+  const clearPending = useCallback(() => {
+    clearTimeout(retryTimer.current);
+    pending.current = null;
+    setSending(false);
   }, []);
 
-  const join = useCallback(
-    (nextCode: string) => {
-      const normalized = nextCode.trim().toUpperCase();
-      codeRef.current = normalized;
-      joinedRef.current = false;
-      setCode(normalized);
-      setSnapshot(null);
-      setError(null);
-      pending.current = null;
-      setConnection('joining');
-      const socket = getSocket();
-      if (socket.connected) {
-        // Ya conectado (ej. revancha): unirse directo.
-        doJoin(normalized);
-      } else {
-        // El handler persistente 'connect' emite unirse al conectar.
-        socket.connect();
-      }
+  const accept = useCallback(
+    (next: OnlineSnapshot) => {
+      if (entry.current?.code !== next.table.code) return;
+      const previous = latest.current;
+      if (
+        previous &&
+        (previous.v !== next.v ||
+          previous.seq > next.seq ||
+          (previous.v === 2 &&
+            next.v === 2 &&
+            previous.revision > next.revision))
+      )
+        return;
+      latest.current = next;
+      setSnapshot(next);
+      const expected = pending.current?.expected;
+      if (expected !== null && expected !== undefined && next.seq >= expected)
+        clearPending();
     },
-    [doJoin],
+    [clearPending],
   );
 
-  const leave = useCallback(() => {
-    codeRef.current = null;
-    pending.current = null;
-    joinedRef.current = false;
-    const socket = getSocket();
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      try {
-        socket.disconnect();
-      } catch {
-        // Salir nunca puede fallar desde el punto de vista del usuario.
-      }
-    };
-    if (socket.connected) {
-      try {
-        emitAck(socket, 'mesa:salir').then(finish, finish);
-        setTimeout(finish, 1500);
-      } catch {
-        finish();
-      }
-    } else {
-      // Nunca se llegó a unir: nada que avisar, solo reset local.
-      finish();
-    }
-    setCode(null);
-    setSnapshot(null);
-    setConnection('idle');
-    setError(null);
-  }, []);
-
-  useEffect(() => {
-    const socket = getSocket();
-    const onEstado = (snap: MatchSnapshot) => {
-      setSnapshot((prev) => (prev && prev.seq > snap.seq ? prev : snap));
-      setConnection((c) =>
-        c === 'reconnecting' || c === 'joining' ? 'connected' : c,
-      );
-    };
-    const onError = (err: { code: string; message: string }) => {
-      push(err.message, 'error');
-    };
-    const onRematch = (payload: { code: string }) => {
-      rematchCb.current(payload.code);
-    };
-    const onGreeting = (payload: { from: string; text: string }) => {
-      setGreeting({ ...payload, at: Date.now() });
-    };
-    const onDisconnect = () => {
-      if (codeRef.current) setConnection('reconnecting');
-    };
-    const onConnect = () => {
-      const current = codeRef.current;
-      if (!current) return;
-      // Unirse (o re-unirse) a la mesa actual.
-      emitAck<{ ok: boolean; error?: string; snapshot?: MatchSnapshot }>(
-        socket,
-        'mesa:unirse',
-        { code: current },
-      )
+  const submit = useCallback(
+    function send(command: Pending) {
+      if (!socket.connected || command.sent || pending.current !== command)
+        return;
+      command.sent = true;
+      void emitAck<ActionAck>(socket, 'mesa:accion', command.payload)
         .then((ack) => {
-          if (codeRef.current !== current) return;
-          if (ack.ok && ack.snapshot) {
-            joinedRef.current = true;
-            setSnapshot(ack.snapshot);
-            setConnection('connected');
-            const retry = pending.current;
-            if (retry) sendActionRef.current(retry.action, retry.commandId);
+          if (pending.current !== command) return;
+          if (!ack.ok) {
+            clearPending();
+            push(ack.error ?? 'Jugada rechazada.', 'error');
+          } else if (
+            ack.seq === undefined ||
+            (latest.current?.seq ?? -1) >= ack.seq
+          ) {
+            clearPending();
           } else {
-            setError(ack.error ?? 'No se pudo volver a la mesa.');
+            command.expected = ack.seq;
+            retryTimer.current = setTimeout(() => {
+              const current = entry.current;
+              if (current && pending.current === command) {
+                void emitAck<JoinResult>(socket, 'mesa:unirse', {
+                  ...current,
+                  v: 2,
+                })
+                  .then((res) => {
+                    if (res.snapshot && entry.current === current)
+                      accept(res.snapshot);
+                  })
+                  .catch(() => undefined);
+              }
+            }, 1000);
+          }
+        })
+        .catch(() => {
+          command.sent = false;
+          if (pending.current === command && socket.connected) {
+            retryTimer.current = setTimeout(() => send(command), 500);
+          }
+        });
+    },
+    [accept, clearPending, push, socket],
+  );
+
+  const doJoin = useCallback(
+    (current: Entry) => {
+      void emitAck<JoinResult>(socket, 'mesa:unirse', { ...current, v: 2 })
+        .then((ack) => {
+          if (entry.current !== current) return;
+          if (
+            ack.ok &&
+            ack.snapshot &&
+            ack.snapshot.table.code === current.code
+          ) {
+            accept(ack.snapshot);
+            setConnection('connected');
+            setError(null);
+            if (pending.current) submit(pending.current);
+          } else {
+            setError(ack.error ?? 'No se pudo unir a la mesa.');
             setConnection('error');
           }
         })
         .catch(() => {
-          if (codeRef.current === current) setConnection('reconnecting');
+          if (entry.current !== current || !socket.connected) return;
+          setError('Sin respuesta del servidor. Reintentá.');
+          setConnection('error');
         });
-    };
-    const onConnectError = (err: Error) => {
-      if (/demasiadas conexiones/i.test(err.message)) {
+    },
+    [accept, socket, submit],
+  );
+
+  const join = useCallback(
+    (nextCode: string, side?: Team) => {
+      const current: Entry = { code: nextCode.trim().toUpperCase(), side };
+      if (entry.current?.code !== current.code) {
+        clearPending();
+        latest.current = null;
+        setSnapshot(null);
+        setGreeting(null);
+      }
+      entry.current = current;
+      setCode(current.code);
+      setError(null);
+      setConnection('joining');
+      if (socket.connected) doJoin(current);
+      else socket.connect();
+    },
+    [clearPending, doJoin, socket],
+  );
+
+  const leave = useCallback(async (): Promise<boolean> => {
+    if (socket.connected && latest.current) {
+      try {
+        const reply = await emitAck<ActionAck>(socket, 'mesa:salir');
+        if (!reply.ok)
+          throw new Error(reply.error ?? 'No se pudo salir. Reintentá.');
+      } catch (err) {
         push(
-          'Hay mucha gente conectada. Esperá unos segundos y reintentá.',
+          err instanceof Error ? err.message : 'No se pudo salir. Reintentá.',
           'error',
         );
-        return;
+        return false;
       }
-      if (/sesión|origen/i.test(err.message)) {
-        getSocket().disconnect();
+    }
+    entry.current = null;
+    latest.current = null;
+    clearPending();
+    socket.disconnect();
+    setCode(null);
+    setSnapshot(null);
+    setGreeting(null);
+    setConnection('idle');
+    setError(null);
+    return true;
+  }, [clearPending, push, socket]);
+
+  useEffect(() => {
+    const onError = (err: { message: string }) => push(err.message, 'error');
+    const onRematch = ({
+      code,
+      fromCode,
+    }: {
+      code: string;
+      fromCode?: string;
+    }) => {
+      if (entry.current && (!fromCode || fromCode === entry.current.code))
+        rematchCb.current(code);
+    };
+    const onGreeting: ServerToClientEvents['mesa:saludo'] = (payload) => {
+      const current = latest.current;
+      if (current?.v === 1 && current.table.code === entry.current?.code)
+        setGreeting({ ...payload, at: Date.now() });
+    };
+    const onDisconnect = (reason: string) => {
+      if (!entry.current) return;
+      if (reason === 'io server disconnect') {
         setError('Tu sesión venció. Recargá la página para seguir.');
+        setConnection('error');
+      } else {
+        setConnection('reconnecting');
+      }
+    };
+    const onConnect = () => {
+      if (entry.current) doJoin(entry.current);
+    };
+    const onConnectError = (err: Error) => {
+      if (/sesión|origen|demasiadas conexiones/i.test(err.message)) {
+        setError(
+          /demasiadas/.test(err.message)
+            ? 'Hay mucha gente conectada. Reintentá en unos segundos.'
+            : 'Tu sesión venció. Recargá la página.',
+        );
         setConnection('error');
       }
     };
-    socket.on('mesa:estado', onEstado);
+    socket.on('mesa:estado', accept);
     socket.on('mesa:error', onError);
     socket.on('mesa:revancha-lista', onRematch);
     socket.on('mesa:saludo', onGreeting);
@@ -189,62 +257,76 @@ export function useOnlineMatch(
     socket.on('connect', onConnect);
     socket.on('connect_error', onConnectError);
     return () => {
-      socket.off('mesa:estado', onEstado);
+      socket.off('mesa:estado', accept);
       socket.off('mesa:error', onError);
       socket.off('mesa:revancha-lista', onRematch);
       socket.off('mesa:saludo', onGreeting);
       socket.off('disconnect', onDisconnect);
       socket.off('connect', onConnect);
       socket.off('connect_error', onConnectError);
+      clearTimeout(retryTimer.current);
+      socket.disconnect();
     };
-  }, []);
+  }, [accept, doJoin, push, socket]);
 
-  const sendActionRef = useRef<(action: Action, commandId?: string) => void>(
-    () => undefined,
-  );
-  sendActionRef.current = (action: Action, commandId?: string) => {
-    const id =
-      commandId ??
-      globalThis.crypto?.randomUUID?.() ??
-      `${Date.now()}-${Math.random()}`;
-    pending.current = { commandId: id, action };
-    emitAck<{ ok: boolean; error?: string; duplicate?: boolean }>(
-      getSocket(),
-      'mesa:accion',
-      { commandId: id, action },
-    )
-      .then((ack) => {
-        if (pending.current?.commandId === id) pending.current = null;
-        if (!ack.ok) push(ack.error ?? 'Jugada rechazada.', 'error');
-      })
-      .catch(() => {
-        // Sin ack (corte en el medio): se reenvía el mismo id al reconectar.
-        push('Sin respuesta: se reintentará al reconectar.', 'error');
-      });
+  const sendAction = (action: Action | TeamAction) => {
+    const state = latest.current;
+    if (!state || pending.current || connection !== 'connected') return;
+    const id = commandId();
+    let payload: Pending['payload'];
+    if (state.v === 2) {
+      if (action.type === 'mazo' && !('confirmed' in action)) return;
+      payload = {
+        v: 2,
+        commandId: id,
+        code: state.table.code,
+        expectedSeq: state.seq,
+        action,
+      };
+    } else {
+      if (action.type === 'quieroRetruco' || action.type === 'quieroValeCuatro')
+        return;
+      payload = { commandId: id, action };
+    }
+    const command = { payload, expected: null, sent: false };
+    pending.current = command;
+    setSending(true);
+    submit(command);
   };
 
-  const sendAction = useCallback((action: Action) => {
-    sendActionRef.current(action);
-  }, []);
+  const changeTeam = async (side: Team): Promise<void> => {
+    const current = entry.current;
+    if (!current || connection !== 'connected') return;
+    try {
+      const ack = await emitAck<JoinResult>(socket, 'mesa:cambiar-equipo', {
+        code: current.code,
+        side,
+      });
+      if (entry.current !== current) return;
+      if (!ack.ok || !ack.snapshot)
+        throw new Error(ack.error ?? 'No se pudo cambiar de equipo.');
+      accept(ack.snapshot);
+    } catch (err) {
+      if (entry.current === current)
+        push(
+          err instanceof Error ? err.message : 'No se pudo cambiar de equipo.',
+          'error',
+        );
+    }
+  };
 
-  const voteRematch = useCallback(() => {
-    emitAck<{ ok: boolean; error?: string }>(getSocket(), 'mesa:revancha').then(
-      (ack) => {
-        if (!ack.ok) push(ack.error ?? 'No se pudo votar.', 'error');
-      },
-    );
-  }, [push]);
+  const voteRematch = async () => {
+    try {
+      const ack = await emitAck<ActionAck>(socket, 'mesa:revancha');
+      if (!ack.ok) throw new Error(ack.error ?? 'No se pudo votar.');
+    } catch (err) {
+      push(err instanceof Error ? err.message : 'No se pudo votar.', 'error');
+    }
+  };
 
-  const sendGreeting = useCallback(
-    (text: Greeting) => {
-      try {
-        getSocket().emit('mesa:saludo', { text });
-      } catch {
-        push('No se pudo enviar el saludo.', 'error');
-      }
-    },
-    [push],
-  );
+  const sendGreeting = (text: Greeting) => {
+    if (socket.connected) socket.emit('mesa:saludo', { text });
+  };
 
   useEffect(() => {
     if (!greeting) return;
@@ -258,9 +340,11 @@ export function useOnlineMatch(
     connection,
     error,
     greeting,
+    sending,
     join,
     leave,
     sendAction,
+    changeTeam,
     voteRematch,
     sendGreeting,
   };

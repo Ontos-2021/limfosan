@@ -1,28 +1,39 @@
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { Action, MatchSnapshot } from '@limfosan/shared';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  Action,
+  ActionAck,
+  JoinResult,
+  MatchSnapshot,
+  SeatId,
+  TeamAction,
+  TeamCommandInput,
+  TeamSnapshot,
+} from '@limfosan/shared';
 import { eq } from 'drizzle-orm';
 import {
   createTestStack,
   ioClient,
   request,
-  truncateBetweenTests,
   type ClientSocket,
   type TestStack,
 } from './helpers.js';
-import { gameEvents, tables } from '../src/db/index.js';
+import { gameEvents, games, tableSeats, tables } from '../src/db/index.js';
+import {
+  buildDeck,
+  cardId,
+  cardLabel,
+  tableOrder,
+} from '@limfosan/juego-truco';
+import { setFlag } from '../src/flags.js';
+import * as teams from './team-fixtures.js';
 
 let stack: TestStack;
 
-beforeAll(async () => {
+beforeEach(async () => {
   stack = await createTestStack();
+  return stack.close;
 });
-
-afterAll(async () => {
-  await stack.close();
-});
-
-truncateBetweenTests(() => stack.handle);
 
 interface Guest {
   userId: string;
@@ -599,4 +610,756 @@ describe('abandono, revancha y saludos', () => {
       pc.disconnect();
     }
   });
+});
+
+describe('mesas de equipos con Postgres y sockets', () => {
+  const peers: teams.Peer[] = [];
+
+  async function connectTeam(name: string) {
+    const identity = await teams.guest(stack, name);
+    const peer = await teams.connectPeer(stack, identity);
+    peers.push(peer);
+    return peer;
+  }
+
+  afterEach(() => teams.disconnectPeers(peers));
+
+  it('C14 · el saludo queda en el duelo actual y se ignora en equipos', async () => {
+    const moving = await connectTeam('Cambia de mesa');
+    const former = await connectTeam('Rival anterior');
+    const rival = await connectTeam('Rival actual');
+    const previous = await createTable(former.identity);
+    const current = await createTable(rival.identity);
+    const greetings = (peer: teams.Peer) =>
+      peer.inbox
+        .filter(({ event }) => event === 'mesa:saludo')
+        .map(({ body }) => body);
+
+    async function joinDuel(peer: teams.Peer, code: string) {
+      expect(
+        await teams.ack<JoinResult>(peer.socket, 'mesa:unirse', { code }),
+      ).toMatchObject({ ok: true, snapshot: { v: 1, table: { code } } });
+    }
+
+    await joinDuel(former, previous);
+    await joinDuel(moving, previous);
+    await joinDuel(rival, current);
+    await joinDuel(moving, current);
+    former.socket.emit('mesa:saludo', { text: '¡Buena mano!' });
+    // Cada confirmación de ingreso pasa por la misma cola que el saludo.
+    await joinDuel(former, previous);
+    rival.socket.emit('mesa:saludo', { text: '¡Buena mano!' });
+    await joinDuel(rival, current);
+    await joinDuel(moving, current);
+    expect(greetings(moving)).toEqual([
+      { from: 'Rival actual', text: '¡Buena mano!' },
+    ]);
+
+    const team = await teams.teamTable(stack, moving.identity, 4);
+    await teams.joinPeer(moving, team);
+    await teams.joinPeer(rival, team, 'B');
+    moving.socket.emit('mesa:saludo', { text: '¡Buena mano!' });
+    await teams.joinPeer(moving, team);
+    await teams.joinPeer(rival, team);
+    expect(greetings(rival)).toHaveLength(0);
+  });
+
+  it('C01 valida capacidad y equipo antes de crear filas', async () => {
+    const host = await teams.guest(stack, 'Capacidades');
+    const options = await request(stack.app)
+      .get('/api/mesas/opciones')
+      .set('Cookie', host.cookie);
+    expect(options.body).toEqual({ teams: false });
+    for (const capacity of [0, -1, 1, 3, 5, 7, 8, 4.5, '4', null]) {
+      await teams
+        .createOnline(stack, host, { capacity, side: 'A' })
+        .expect(400);
+    }
+    for (const input of [
+      { capacity: 4 },
+      { capacity: 6, side: null },
+      { capacity: 4, side: 'C' },
+      { capacity: 2, side: 'B' },
+    ]) {
+      await teams.createOnline(stack, host, input).expect(400);
+    }
+    await teams
+      .createOnline(stack, host, { capacity: 4, side: 'A' })
+      .expect(503);
+    expect(await stack.handle.db.select().from(tables)).toHaveLength(0);
+    expect(await stack.handle.db.select().from(tableSeats)).toHaveLength(0);
+
+    await setFlag(stack.handle.db, 'team_tables', true, null);
+    for (const [expected, input] of [
+      [2, {}],
+      [2, { capacity: 2 }],
+      [4, { capacity: 4, side: 'A' }],
+      [6, { capacity: 6, side: 'B' }],
+    ] as const) {
+      const res = await teams.createOnline(stack, host, input).expect(201);
+      expect((await teams.dbTable(stack, res.body.code)).capacity).toBe(
+        expected,
+      );
+      expect(await teams.dbSeats(stack, res.body.code)).toHaveLength(1);
+    }
+  });
+
+  it('C02/C03/C08 libera, cambia y disputa el último cupo sin empezar con un ausente', async () => {
+    const host = await connectTeam('Cambia de equipo');
+    const second = await connectTeam('Socio de A');
+    const absent = await connectTeam('Reserva de B');
+    const outsider = await connectTeam('Aspirante uno');
+    const rival = await connectTeam('Aspirante dos');
+    const code = await teams.teamTable(stack, host.identity, 4);
+    await teams.joinPeer(host, code);
+    await teams.joinPeer(second, code, 'A');
+    expect(second.latest().table.status).toBe('waiting');
+    expect(second.latest().hand).toBeNull();
+
+    const oldTab = await teams.connectPeer(stack, host.identity);
+    peers.push(oldTab);
+    await teams.joinPeer(oldTab, code);
+    const fullSide = await teams.ack<JoinResult>(
+      outsider.socket,
+      'mesa:unirse',
+      { code, v: 2, side: 'A' },
+    );
+    expect(fullSide.ok).toBe(false);
+    expect(fullSide.snapshot).toBeUndefined();
+
+    const moved = await teams.ack<JoinResult>(
+      host.socket,
+      'mesa:cambiar-equipo',
+      { code, side: 'B' },
+    );
+    expect(moved.snapshot?.me.seat).toBe('p1');
+    await teams.waitFor(oldTab, (snap) => snap.me.seat === 'p1');
+    expect((await teams.dbSeats(stack, code)).map(({ seat }) => seat)).toEqual([
+      'p1',
+      'p2',
+    ]);
+    await teams.joinPeer(absent, code, 'B');
+    const denied = await teams.ack<JoinResult>(
+      second.socket,
+      'mesa:cambiar-equipo',
+      { code, side: 'B' },
+    );
+    expect(denied.ok).toBe(false);
+    expect(second.latest().me.seat).toBe('p2');
+
+    absent.socket.disconnect();
+    await teams.waitFor(host, (snap) =>
+      snap.seats.some((seat) => seat.seat === 'p3' && !seat.online),
+    );
+    const candidates = await Promise.all(
+      [outsider, rival].map((peer) =>
+        teams.ack<JoinResult>(peer.socket, 'mesa:unirse', {
+          code,
+          v: 2,
+          side: 'A',
+        }),
+      ),
+    );
+    expect(candidates.filter((reply) => reply.ok)).toHaveLength(1);
+    const winner = candidates[0].ok ? outsider : rival;
+    const loser = candidates[0].ok ? rival : outsider;
+    expect(loser.snapshots).toEqual([]);
+    expect(candidates.find((reply) => !reply.ok)?.snapshot).toBeUndefined();
+    const reserved = await teams.waitFor(
+      host,
+      (snap) => snap.seats.length === 4,
+    );
+    expect(reserved.hand).toBeNull();
+    expect(reserved.timers).toBeNull();
+    expect(await stack.handle.db.select().from(games)).toHaveLength(0);
+
+    const returned = await teams.connectPeer(stack, absent.identity);
+    peers.push(returned);
+    await teams.joinPeer(returned, code, 'A'); // La identidad ya tiene B2/p3.
+    const players = [winner, host, second, returned];
+    await Promise.all(
+      [...players, oldTab].map((peer) =>
+        teams.waitFor(peer, (snap) => snap.table.status === 'playing'),
+      ),
+    );
+    expect(oldTab.latest().hand?.myCards).toEqual(host.latest().hand?.myCards);
+    expect(players.flatMap((peer) => peer.latest().hand!.myCards)).toHaveLength(
+      12,
+    );
+    expect(
+      new Set(
+        players.flatMap((peer) => peer.latest().hand!.myCards.map(cardId)),
+      ).size,
+    ).toBe(12);
+    const row = await teams.dbTable(stack, code);
+    expect(
+      await stack.handle.db
+        .select()
+        .from(games)
+        .where(eq(games.tableId, row.id)),
+    ).toHaveLength(1);
+    const rows = await teams.dbSeats(stack, code);
+    expect(new Set(rows.map(({ userId }) => userId)).size).toBe(4);
+    expect(rows.map(({ seat }) => seat)).toEqual(['p0', 'p1', 'p2', 'p3']);
+    const metadata = await teams
+      .getMeta(stack, code, loser.identity)
+      .expect(200);
+    expect(metadata.body).toEqual({
+      code,
+      capacity: 4,
+      availability: 'full',
+      seated: false,
+      cupos: null,
+    });
+    const attack = await teams.ack<ActionAck>(
+      loser.socket,
+      'mesa:accion',
+      teams.command(host, { type: 'truco' }),
+    );
+    expect(attack.ok).toBe(false);
+    expect(loser.snapshots).toHaveLength(0);
+  });
+
+  it.each([4, 6] as const)(
+    'C06/C08 termina por puntos y audita todos los pares de %i sesiones',
+    async (capacity) => {
+      const { code, next } = await teams.playingTable(stack, capacity, peers);
+      const outsider = await connectTeam('Séptimo invitado');
+      const full = await teams.ack<JoinResult>(outsider.socket, 'mesa:unirse', {
+        code,
+        v: 2,
+        side: 'A',
+      });
+      expect(full).toMatchObject({ ok: false, error: 'Mesa llena.' });
+      const rows = await teams.dbSeats(stack, code);
+      expect(rows.map(({ seat }) => seat)).toEqual(tableOrder(capacity));
+      expect(new Set(rows.map(({ userId }) => userId)).size).toBe(capacity);
+      const directions = new Set<string>();
+      const originals = new Map<number, Map<SeatId, Set<string>>>();
+      const publicCards = new Map<number, Map<string, number>>();
+      const playedBy = new Set<SeatId>();
+      const calls = new Set<string>();
+      let finalRequest: { peer: teams.Peer; payload: TeamCommandInput } | null =
+        null;
+      expect(next[0].latest().scores).toEqual({ A: 0, B: 0 });
+
+      for (let steps = 0; steps < 400; steps++) {
+        const snap = next[0].latest();
+        expect(snap.hand).not.toBeNull();
+        const hand = snap.hand!;
+        if (!originals.has(hand.number)) {
+          originals.set(
+            hand.number,
+            new Map(
+              next.map((peer) => [
+                peer.latest().me.seat,
+                new Set(peer.latest().hand!.myCards.map(cardId)),
+              ]),
+            ),
+          );
+          publicCards.set(hand.number, new Map());
+        }
+        for (const peer of next) {
+          const personal = peer.latest();
+          expect(publicTeamView(personal)).toEqual(publicTeamView(snap));
+          auditTeamSnapshot(personal, originals, publicCards, directions);
+        }
+        if (snap.result) break;
+        const actor = teams.bySeat(next, snap.actor);
+        const view = actor.latest();
+        const legal = view.allowed;
+        const prefer = (type: TeamAction['type']) =>
+          legal.find((action) => action.type === type);
+        const pending = hand.pending;
+        const play = prefer('play');
+        const action = pending
+          ? (hand.number === 1 &&
+              pending.kind === 'truco' &&
+              prefer('envido')) ||
+            prefer('quieroRetruco') ||
+            prefer('quieroValeCuatro') ||
+            prefer('quiero')
+          : (!hand.plays.length && !hand.tricks.length && prefer('truco')) ||
+            play;
+        if (!action) throw new Error('La mesa no ofrece acción para avanzar.');
+        if (action.type === 'play') {
+          playedBy.add(view.me.seat);
+          publicCards.get(hand.number)!.set(action.card, snap.seq + 1);
+        } else calls.add(action.type);
+
+        const payload = teams.command(actor, action);
+        finalRequest = { peer: actor, payload };
+        const res = await teams.ack<ActionAck>(
+          actor.socket,
+          'mesa:accion',
+          payload,
+        );
+        expect(res).toEqual({ ok: true, seq: snap.seq + 1 });
+        await Promise.all(
+          next.map((peer) =>
+            teams.waitFor(peer, (view) => view.seq === res.seq),
+          ),
+        );
+      }
+
+      expect(directions.size).toBe(capacity * (capacity - 1));
+      expect([...playedBy].sort()).toEqual(tableOrder(capacity));
+      expect(calls.has('truco')).toBe(true);
+      expect(calls.has('envido')).toBe(true);
+      expect(originals.size).toBeGreaterThan(2);
+      const end = next[0].latest();
+      expect(end.result?.reason).toBe('puntos');
+      expect(end.scores[end.result!.winner]).toBeGreaterThanOrEqual(30);
+      expect(outsider.inbox).toEqual([]);
+      expect(
+        (await teams.getMeta(stack, code, outsider.identity)).body,
+      ).toEqual({
+        code,
+        capacity,
+        availability: 'closed',
+        seated: false,
+        cupos: null,
+      });
+      expect(
+        await teams.ack<ActionAck>(
+          finalRequest!.peer.socket,
+          'mesa:accion',
+          finalRequest!.payload,
+        ),
+      ).toEqual({ ok: true, seq: end.seq, duplicate: true });
+      const rejected = await teams.ack<ActionAck>(
+        finalRequest!.peer.socket,
+        'mesa:accion',
+        teams.command(finalRequest!.peer, { type: 'truco' }),
+      );
+      expect(rejected.ok).toBe(false);
+      const id = (await teams.dbTable(stack, code)).id;
+      expect(
+        await stack.handle.db
+          .select()
+          .from(gameEvents)
+          .where(eq(gameEvents.tableId, id)),
+      ).toHaveLength(end.seq);
+      for (const peer of next) {
+        // Incluye confirmaciones y retransmisiones, ordenadas con el número de mano
+        // de cada vista para no tratar un reparto anterior como una revelación nueva.
+        for (const item of peer.inbox) {
+          if (item.event === 'mesa:estado' || item.event === 'ack:unirse') {
+            auditTeamSnapshot(
+              item.body as TeamSnapshot,
+              originals,
+              publicCards,
+              new Set(),
+            );
+          }
+        }
+      }
+    },
+    120_000,
+  );
+
+  it('C07/C10 rechaza identidades, carta y secuencia falsas, revierte un fallo y deduplica', async () => {
+    const { code, next } = await teams.playingTable(stack, 6, peers);
+    const [a, b, c] = next;
+    const origin = a.latest();
+    const selected = cardId(origin.hand!.myCards[0]);
+    const stale = teams.command(
+      a,
+      { type: 'play', card: selected },
+      { expectedSeq: 5 },
+    );
+    const rivalCard = cardId(b.latest().hand!.myCards[0]);
+    const partnerCard = cardId(c.latest().hand!.myCards[0]);
+    const [gameBefore] = await stack.handle.db.select().from(games);
+    for (const [peer, payload] of [
+      [a, stale],
+      [a, { ...stale, expectedSeq: 0, code: 'ZZZZZZ' }],
+      [a, { ...stale, expectedSeq: 0, seat: 'p3' }],
+      [a, teams.command(a, { type: 'play', card: partnerCard })],
+      [a, teams.command(a, { type: 'play', card: rivalCard })],
+      [b, teams.command(b, { type: 'truco' })],
+      [a, teams.command(a, { type: 'retruco' })],
+      [a, { commandId: randomUUID(), action: { type: 'truco' } }],
+      [a, { ...stale, expectedSeq: 0, v: 3 }],
+    ] as const) {
+      const denied = await teams.ack<ActionAck>(
+        peer.socket,
+        'mesa:accion',
+        payload,
+      );
+      expect(denied.ok).toBe(false);
+      expect(denied).not.toHaveProperty('snapshot');
+    }
+    expect(
+      (
+        await teams.ack<JoinResult>(a.socket, 'mesa:cambiar-equipo', {
+          code,
+          side: 'B',
+        })
+      ).ok,
+    ).toBe(false);
+    expect(a.latest().timers).toEqual(origin.timers);
+    expect(a.latest().revision).toBe(origin.revision);
+    expect((await stack.handle.db.select().from(games))[0]).toEqual(gameBefore);
+    expect(await stack.handle.db.select().from(gameEvents)).toHaveLength(0);
+
+    const same = teams.command(a, { type: 'truco' });
+    const transaction = stack.handle.db.transaction.bind(stack.handle.db);
+    const failure = vi
+      .spyOn(stack.handle.db, 'transaction')
+      .mockImplementationOnce((operation, config) =>
+        transaction(async (tx) => {
+          await operation(tx);
+          throw new Error('fallo antes de confirmar');
+        }, config),
+      );
+    try {
+      expect(
+        (await teams.ack<ActionAck>(a.socket, 'mesa:accion', same)).ok,
+      ).toBe(false);
+    } finally {
+      failure.mockRestore();
+    }
+    expect((await stack.handle.db.select().from(games))[0]).toEqual(gameBefore);
+    expect(await stack.handle.db.select().from(gameEvents)).toHaveLength(0);
+
+    const another = await teams.connectPeer(stack, a.identity);
+    peers.push(another);
+    await teams.joinPeer(another, code);
+    // El primer envío no espera su confirmación. El segundo reutiliza la orden.
+    a.socket.emit('mesa:accion', same, () => undefined);
+    await teams.waitFor(b, (snap) => snap.seq === 1);
+    const results = await Promise.all(
+      [another, a].map((peer) =>
+        teams.ack<ActionAck>(peer.socket, 'mesa:accion', same),
+      ),
+    );
+    expect(results).toEqual(
+      Array(2).fill({ ok: true, duplicate: true, seq: 1 }),
+    );
+    expect(
+      (
+        await teams.ack<ActionAck>(another.socket, 'mesa:accion', {
+          ...same,
+          action: { type: 'mazo', confirmed: true },
+        })
+      ).ok,
+    ).toBe(false);
+    expect((await teams.ack<ActionAck>(b.socket, 'mesa:accion', same)).ok).toBe(
+      false,
+    );
+    expect(
+      (
+        await teams.ack<ActionAck>(
+          b.socket,
+          'mesa:accion',
+          teams.command(b, { type: 'quiero' }),
+        )
+      ).ok,
+    ).toBe(false);
+    expect(await stack.handle.db.select().from(gameEvents)).toHaveLength(1);
+    const pie = teams.bySeat(next, next[0].latest().actor);
+    await teams.send(pie, { type: 'quiero' }, next);
+    expect(a.latest().hand?.myCards.map(cardId)).toContain(selected);
+  });
+
+  it('C11/C12 preserva votos, reevalúa al volver y vincula una única revancha reservada', async () => {
+    const { code, next } = await teams.playingTable(stack, 4, peers);
+    const [a, b, c, d] = next;
+    await teams.ack(a.socket, 'mesa:salir');
+    const done = await teams.waitFor(
+      d,
+      (snap) => snap.result?.reason === 'abandono',
+    );
+    expect(done.result).toMatchObject({
+      winner: 'B',
+      bySeat: 'p0',
+      scores: { A: 0, B: 0 },
+    });
+    await teams.joinPeer(a, code);
+    for (const member of [a, b, c])
+      await teams.ack(member.socket, 'mesa:revancha');
+    await teams.ack(b.socket, 'mesa:revancha');
+    const almost = await teams.waitFor(
+      d,
+      (snap) => snap.rematch.votes.length === 3,
+    );
+    expect(almost.rematch.newCode).toBeNull();
+    await teams.ack(c.socket, 'mesa:salir');
+    await teams.waitFor(d, (snap) => snap.rematch.votes.length === 2);
+    await teams.joinPeer(c, code);
+    await teams.ack(c.socket, 'mesa:revancha');
+
+    d.socket.disconnect();
+    await teams.waitFor(a, (snap) =>
+      snap.seats.some(({ seat, online }) => seat === 'p3' && !online),
+    );
+    const back = await teams.connectPeer(stack, d.identity);
+    peers.push(back);
+    await teams.joinPeer(back, code);
+    await setFlag(stack.handle.db, 'new_tables', false, null);
+    await teams.ack(back.socket, 'mesa:revancha');
+    const unanimous = await teams.waitFor(
+      a,
+      (snap) => snap.rematch.votes.length === 4,
+    );
+    expect(unanimous.rematch.newCode).toBeNull();
+    await setFlag(stack.handle.db, 'new_tables', true, null);
+    const secondTab = await teams.connectPeer(stack, d.identity);
+    peers.push(secondTab);
+    await Promise.all([
+      teams.joinPeer(secondTab, code),
+      teams.ack(back.socket, 'mesa:revancha'),
+    ]);
+    const agreed = await teams.waitFor(
+      a,
+      (snap) => snap.rematch.newCode !== null,
+    );
+    const newCode = agreed.rematch.newCode!;
+    expect(newCode).not.toBe(code);
+    expect(await stack.handle.db.select().from(tables)).toHaveLength(2);
+    expect(
+      (await teams.dbSeats(stack, newCode)).map(({ seat, userId }) => [
+        seat,
+        userId,
+      ]),
+    ).toEqual(
+      (await teams.dbSeats(stack, code)).map(({ seat, userId }) => [
+        seat,
+        userId,
+      ]),
+    );
+    const outsider = await connectTeam('Sin reserva');
+    expect(
+      (
+        await teams.ack<JoinResult>(outsider.socket, 'mesa:unirse', {
+          code: newCode,
+          v: 2,
+          side: 'A',
+        })
+      ).ok,
+    ).toBe(false);
+    const wait = await teams.joinPeer(a, newCode);
+    expect(wait.table).toMatchObject({ status: 'waiting', reserved: true });
+    expect(wait.hand).toBeNull();
+    await teams.joinPeer(b, newCode);
+    await teams.ack(b.socket, 'mesa:salir');
+    const cancelled = await teams.waitFor(
+      a,
+      (snap) => snap.table.status === 'cancelled',
+    );
+    expect(cancelled.result).toBeNull();
+    expect(cancelled.hand).toBeNull();
+    expect((await teams.dbTable(stack, code)).newTableId).toBe(
+      (await teams.dbTable(stack, newCode)).id,
+    );
+    expect(await stack.handle.db.select().from(games)).toHaveLength(1);
+    expect(
+      (
+        await teams.ack<JoinResult>(outsider.socket, 'mesa:unirse', {
+          code: newCode,
+          v: 2,
+          side: 'A',
+        })
+      ).ok,
+    ).toBe(false);
+  });
+});
+
+function publicTeamView(snap: TeamSnapshot) {
+  const { me, hand, allowed, mazo, response, ...publicFields } = snap;
+  expect(me.name).toBeTruthy();
+  expect(Array.isArray(allowed)).toBe(true);
+  expect(mazo === null || typeof mazo.points === 'number').toBe(true);
+  expect(response === null || typeof response.accept === 'number').toBe(true);
+  if (!hand) return publicFields;
+  const { myCards, ...publicHand } = hand;
+  expect(myCards.length).toBeLessThanOrEqual(3);
+  return { ...publicFields, hand: publicHand };
+}
+
+function auditTeamSnapshot(
+  snap: TeamSnapshot,
+  originals: Map<number, Map<SeatId, Set<string>>>,
+  publicCards: Map<number, Map<string, number>>,
+  directions: Set<string>,
+) {
+  const hand = snap.hand;
+  const { previous, ...current } = hand ?? { previous: null };
+  const visible = (number: number) =>
+    new Set(
+      [...(publicCards.get(number) ?? [])]
+        .filter(([, seq]) => seq <= snap.seq)
+        .map(([id]) => id),
+    );
+  const known = visible(hand?.number ?? 0);
+  const mine = originals.get(hand?.number ?? 0)?.get(snap.me.seat) ?? new Set();
+  for (const [other, cards] of originals.get(hand?.number ?? 0) ?? []) {
+    if (other !== snap.me.seat) {
+      directions.add(`${snap.me.seat}→${other}`);
+      for (const id of cards)
+        if (!known.has(id)) expect(mine.has(id)).toBe(false);
+    }
+  }
+  for (const card of mine) known.add(card);
+  const forbidden =
+    /^(initialHands|hands|seed|deck|envidoValues|suspendedTruco|sessionId|userId|action)$/i;
+  const audit = (item: unknown, permitted: Set<string>): void => {
+    if (typeof item === 'string') {
+      for (const { id, label } of auditCards) {
+        if (item.match(new RegExp(`(?<![0-9])(?:${id}|${label})(?![a-z0-9])`)))
+          expect(permitted.has(id)).toBe(true);
+      }
+    } else if (Array.isArray(item)) {
+      for (const entry of item) audit(entry, permitted);
+    } else if (item && typeof item === 'object') {
+      const value = item as Record<string, unknown>;
+      if ('rank' in value && 'suit' in value) {
+        const matching = auditCards.find(
+          ({ card }) => card.rank === value.rank && card.suit === value.suit,
+        );
+        expect(matching).toBeDefined();
+        expect(permitted.has(matching!.id)).toBe(true);
+      }
+      for (const [key, entry] of Object.entries(value)) {
+        expect(key).not.toMatch(forbidden);
+        audit(entry, permitted);
+      }
+    }
+  };
+  audit({ ...snap, hand: current }, known);
+  if (previous) audit(previous, visible(previous.number));
+}
+
+const auditCards = buildDeck().map((card) => ({
+  card,
+  id: cardId(card),
+  label: cardLabel(card),
+}));
+
+it('C11/C12 · recarga una espera reservada, reparte solo con unanimidad presente y rota la mano', async () => {
+  const peers: teams.Peer[] = [];
+  try {
+    const { code, next } = await teams.playingTable(stack, 4, peers);
+    await teams.send(next[0], { type: 'truco' }, next);
+    await teams.send(next[3], { type: 'noQuiero' }, next);
+    await teams.ack(next[1].socket, 'mesa:salir');
+    await teams.waitFor(next[0], (snap) => snap.result !== null);
+    await teams.joinPeer(next[1], code);
+    await Promise.all(
+      next.map((peer) => teams.ack(peer.socket, 'mesa:revancha')),
+    );
+    const done = await teams.waitFor(
+      next[0],
+      (snap) => snap.rematch.newCode !== null,
+    );
+    const newCode = done.rematch.newCode!;
+    const waiting = await teams.joinPeer(next[0], newCode);
+    expect(waiting.hand).toBeNull();
+    next[0].socket.disconnect();
+    await expect
+      .poll(
+        async () => (await teams.dbSeats(stack, newCode))[0].reservedUntil,
+        { timeout: 2000 },
+      )
+      .not.toBeNull();
+    stack.manager.clearMemoryForTests();
+    const rejoined: teams.Peer[] = [];
+    for (const peer of next) {
+      peer.socket.disconnect();
+      const fresh = await teams.connectPeer(stack, peer.identity);
+      peers.push(fresh);
+      rejoined.push(fresh);
+    }
+    for (let index = 0; index < rejoined.length - 1; index++) {
+      const snap = await teams.joinPeer(rejoined[index], newCode);
+      expect(snap.hand).toBeNull();
+      expect(snap.me.seat).toBe(next[index].latest().me.seat);
+    }
+    await teams.joinPeer(rejoined[3], newCode);
+    const deal = await teams.waitFor(
+      rejoined[0],
+      (snap) => snap.table.status === 'playing',
+    );
+    expect(deal.hand?.mano).toBe('p2');
+    expect(deal.scores).toEqual({ A: 0, B: 0 });
+    expect(deal.seq).toBe(0);
+    expect(
+      (await teams.dbSeats(stack, newCode)).map(({ reconnects }) => reconnects),
+    ).toEqual([0, 0, 0, 0]);
+    const id = (await teams.dbTable(stack, newCode)).id;
+    await stack.handle.db
+      .update(games)
+      .set({ rulesVersion: 'eq99' })
+      .where(eq(games.tableId, id));
+    stack.manager.clearMemoryForTests();
+    expect(
+      await teams.ack<JoinResult>(rejoined[3].socket, 'mesa:unirse', {
+        code: newCode,
+        v: 2,
+      }),
+    ).toMatchObject({ ok: false });
+    expect(
+      (
+        await stack.handle.db.select().from(games).where(eq(games.tableId, id))
+      )[0].rulesVersion,
+    ).toBe('eq99');
+  } finally {
+    teams.disconnectPeers(peers);
+  }
+});
+
+it('C02 · seis reservas con un ausente y cliente anterior a v2', async () => {
+  const peers: teams.Peer[] = [];
+  try {
+    for (const seat of tableOrder(6)) {
+      const identity = await teams.guest(stack, `Plaza ${seat}`);
+      peers.push(await teams.connectPeer(stack, identity));
+    }
+    const host = peers[0];
+    const code = await teams.teamTable(stack, host.identity, 6);
+    await teams.joinPeer(host, code);
+    expect(
+      await teams.ack<JoinResult>(peers[1].socket, 'mesa:unirse', { code }),
+    ).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('Recargá'),
+    });
+    expect(await teams.dbSeats(stack, code)).toHaveLength(1);
+    await teams.joinPeer(peers[1], code, 'B');
+    expect(host.latest().hand).toBeNull();
+    host.socket.disconnect();
+    await teams.waitFor(
+      peers[1],
+      (view) => view.seats.find(({ seat }) => seat === 'p0')?.online === false,
+    );
+    for (let index = 2; index < 6; index++)
+      await teams.joinPeer(peers[index], code, index % 2 ? 'B' : 'A');
+    const waiting = await teams.waitFor(
+      peers[1],
+      (view) => view.seats.length === 6,
+    );
+    expect(waiting.table.status).toBe('waiting');
+    expect(waiting.seats.filter(({ online }) => online)).toHaveLength(5);
+    expect(waiting.hand).toBeNull();
+    expect(waiting.timers).toBeNull();
+    expect(await stack.handle.db.select().from(games)).toHaveLength(0);
+    const fresh = await teams.connectPeer(stack, host.identity);
+    peers.push(fresh);
+    await teams.joinPeer(fresh, code, 'B');
+    const active = [...peers.slice(1, 6), fresh];
+    await Promise.all(
+      active.map((peer) =>
+        teams.waitFor(peer, (view) => view.table.status === 'playing'),
+      ),
+    );
+    expect(
+      new Set(active.flatMap((peer) => peer.latest().hand!.myCards.map(cardId)))
+        .size,
+    ).toBe(18);
+    expect(await stack.handle.db.select().from(games)).toHaveLength(1);
+    expect(await stack.handle.db.select().from(gameEvents)).toHaveLength(0);
+  } finally {
+    teams.disconnectPeers(peers);
+  }
 });

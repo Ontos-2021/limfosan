@@ -1,3 +1,8 @@
+import {
+  CreateTableSchema,
+  JoinTableSchema,
+  TeamCommandSchema,
+} from '../src/contracts.js';
 import { describe, expect, it } from 'vitest';
 import {
   CommandSchema,
@@ -101,5 +106,66 @@ describe('contratos de partida', () => {
       true,
     );
     expect(GreetingSchema.safeParse({ text: 'hola' }).success).toBe(false);
+  });
+});
+
+describe('mesas por equipos', () => {
+  it.each([0, -2, 1, 3, 5, 7, 8, 4.5, '4', null])('rechaza %j', (capacity) => {
+    expect(CreateTableSchema.safeParse({ capacity, side: 'A' }).success).toBe(
+      false,
+    );
+  });
+
+  it('mantiene el duelo por omisión y exige un lado válido para equipos', () => {
+    expect(CreateTableSchema.parse({})).toEqual({ capacity: 2 });
+    for (const capacity of [4, 6]) {
+      expect(CreateTableSchema.parse({ capacity, side: 'B' })).toEqual({
+        capacity,
+        side: 'B',
+      });
+      expect(CreateTableSchema.safeParse({ capacity }).success).toBe(false);
+      expect(CreateTableSchema.safeParse({ capacity, side: 'C' }).success).toBe(
+        false,
+      );
+    }
+    expect(
+      CreateTableSchema.safeParse({ capacity: 2, side: 'A' }).success,
+    ).toBe(false);
+    expect(CreateTableSchema.safeParse(null).success).toBe(false);
+  });
+
+  it('valida versión, secuencia, mesa, confirmación e identidad del comando', () => {
+    const command = {
+      v: 2,
+      code: 'abc123',
+      expectedSeq: 0,
+      commandId: 'ac7bb28a-b150-460a-b347-004e769b3593',
+      action: { type: 'quieroRetruco' },
+    };
+    expect(TeamCommandSchema.parse(command).code).toBe('ABC123');
+    for (const invalid of [
+      { v: 3 },
+      { expectedSeq: -1 },
+      { expectedSeq: '1' },
+      { expectedSeq: 1.5 },
+      { code: '???' },
+      { commandId: 'un-id' },
+      { seat: 'p5' },
+      { action: { type: 'play', card: '1-espada', seat: 'p5' } },
+      { action: { type: 'mazo' } },
+    ])
+      expect(
+        TeamCommandSchema.safeParse({ ...command, ...invalid }).success,
+      ).toBe(false);
+    expect(
+      TeamCommandSchema.safeParse({
+        ...command,
+        action: { type: 'mazo', confirmed: true },
+      }).success,
+    ).toBe(true);
+    expect(
+      JoinTableSchema.safeParse({ code: 'ABC123', side: 'C', v: 2 }).success,
+    ).toBe(false);
+    expect(JoinTableSchema.safeParse({ code: 'ABC123' }).success).toBe(true);
   });
 });

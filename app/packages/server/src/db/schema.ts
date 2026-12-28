@@ -1,7 +1,9 @@
+import { sql } from 'drizzle-orm';
 import {
   bigint,
   boolean,
   date,
+  check,
   index,
   integer,
   jsonb,
@@ -88,23 +90,31 @@ export const emailTokens = pgTable(
   (t) => [unique('email_tokens_hash_uniq').on(t.tokenHash)],
 );
 
-export const tables = pgTable('tables', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  /** Código humano de 6 caracteres para compartir por enlace. */
-  code: varchar('code', { length: 6 }).notNull().unique(),
-  /** waiting (falta rival) | playing | finished. */
-  status: varchar('status', { length: 16 }).notNull().default('waiting'),
-  hostUserId: uuid('host_user_id').references(() => users.id, {
-    onDelete: 'set null',
-  }),
-  /** Votos de revancha: ['p0','p1'] como JSON. */
-  rematchVotes: jsonb('rematch_votes').notNull().default([]),
-  newTableId: uuid('new_table_id'),
-  createdAt: timestamp('created_at', { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-  finishedAt: timestamp('finished_at', { withTimezone: true }),
-});
+export const tables = pgTable(
+  'tables',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    /** Código humano de 6 caracteres para compartir por enlace. */
+    code: varchar('code', { length: 6 }).notNull().unique(),
+    capacity: integer('capacity').$type<2 | 4 | 6>().notNull().default(2),
+    revision: integer('revision').notNull().default(0),
+    rematchLocked: boolean('rematch_locked').notNull().default(false),
+    firstSeat: varchar('first_seat', { length: 2 }).notNull().default('p0'),
+    /** waiting | playing | finished | cancelled. */
+    status: varchar('status', { length: 16 }).notNull().default('waiting'),
+    hostUserId: uuid('host_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    /** Votos de revancha: ['p0','p1'] como JSON. */
+    rematchVotes: jsonb('rematch_votes').notNull().default([]),
+    newTableId: uuid('new_table_id'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+  },
+  (t) => [check('tables_capacity_check', sql`${t.capacity} in (2, 4, 6)`)],
+);
 
 export const tableSeats = pgTable(
   'table_seats',
@@ -112,7 +122,7 @@ export const tableSeats = pgTable(
     tableId: uuid('table_id')
       .notNull()
       .references(() => tables.id, { onDelete: 'cascade' }),
-    /** 'p0' | 'p1'. */
+    /** 'p0' a 'p5', según capacidad. */
     seat: varchar('seat', { length: 2 }).notNull(),
     userId: uuid('user_id')
       .notNull()
@@ -121,6 +131,7 @@ export const tableSeats = pgTable(
       .notNull()
       .defaultNow(),
     leftAt: timestamp('left_at', { withTimezone: true }),
+    reservedUntil: timestamp('reserved_until', { withTimezone: true }),
     reconnects: integer('reconnects').notNull().default(0),
     lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
   },

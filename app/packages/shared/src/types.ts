@@ -1,4 +1,10 @@
 import type {
+  ChangeTeamInput,
+  JoinTableInput,
+  TeamCommandInput,
+} from './contracts.js';
+import type { TeamSnapshot, TeamTableMeta } from './teams.js';
+import type {
   Action,
   Card,
   EnvidoResult,
@@ -91,10 +97,14 @@ export interface TableMeta {
 /* Protocolo Socket.IO (tipado en ambos extremos)                      */
 /* ------------------------------------------------------------------ */
 
+export type OnlineSnapshot = MatchSnapshot | TeamSnapshot;
+export type OnlineTableMeta =
+  (TableMeta & { capacity: 2; mySeat: PlayerId | null }) | TeamTableMeta;
+
 export interface JoinResult {
   ok: boolean;
   error?: string;
-  snapshot?: MatchSnapshot;
+  snapshot?: OnlineSnapshot;
 }
 
 export interface ActionAck {
@@ -107,11 +117,15 @@ export interface ActionAck {
 
 export interface ClientToServerEvents {
   'mesa:unirse': (
-    payload: { code: string },
+    payload: JoinTableInput,
+    ack: (res: JoinResult) => void,
+  ) => void;
+  'mesa:cambiar-equipo': (
+    payload: ChangeTeamInput,
     ack: (res: JoinResult) => void,
   ) => void;
   'mesa:accion': (
-    payload: { commandId: string; action: Action },
+    payload: { commandId: string; action: Action } | TeamCommandInput,
     ack: (res: ActionAck) => void,
   ) => void;
   'mesa:revancha': (
@@ -122,9 +136,9 @@ export interface ClientToServerEvents {
 }
 
 export interface ServerToClientEvents {
-  'mesa:estado': (snapshot: MatchSnapshot) => void;
+  'mesa:estado': (snapshot: OnlineSnapshot) => void;
   'mesa:error': (error: { code: string; message: string }) => void;
-  'mesa:revancha-lista': (payload: { code: string }) => void;
+  'mesa:revancha-lista': (payload: { code: string; fromCode?: string }) => void;
   'mesa:saludo': (payload: { from: string; text: string }) => void;
 }
 

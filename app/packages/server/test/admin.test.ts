@@ -7,7 +7,8 @@ import {
   type TestStack,
 } from './helpers.js';
 import { totpCodeAt } from '../src/auth/totp.js';
-import { users } from '../src/db/index.js';
+import { gameEvents, sessions, users } from '../src/db/index.js';
+import * as teams from './team-fixtures.js';
 
 let stack: TestStack;
 
@@ -271,5 +272,80 @@ describe('invitaciones, flags, baneos y métricas', () => {
       .set('x-csrf-token', csrf)
       .send({});
     expect(handled.status).toBe(200);
+  });
+
+  it('C07/C11 · el admin retira altas sin cortar titulares, expulsa sesiones inválidas y respeta new_tables', async () => {
+    const admin = await adminAgent();
+    const csrf = await csrfOf(admin);
+    const flag = (key: string, enabled: boolean) =>
+      admin
+        .post(`/api/admin/flags/${key}`)
+        .set('x-csrf-token', csrf)
+        .send({ enabled })
+        .expect(200);
+    expect((await admin.get('/api/admin/flags')).body.flags).toContainEqual({
+      key: 'team_tables',
+      enabled: false,
+    });
+    await flag('team_tables', true);
+    const peers: teams.Peer[] = [];
+    try {
+      const host = await teams.guest(stack, 'Titular en pausa');
+      const visitor = await teams.guest(stack, 'Otro invitado');
+      const res = await teams
+        .createOnline(stack, host, { capacity: 4, side: 'A' })
+        .expect(201);
+      const code: string = res.body.code;
+      const socket = await teams.connectPeer(stack, host);
+      const other = await teams.connectPeer(stack, visitor);
+      peers.push(socket, other);
+      await flag('team_tables', false);
+      await teams
+        .createOnline(stack, host, { capacity: 6, side: 'A' })
+        .expect(503);
+      await flag('new_tables', false);
+      await teams.joinPeer(socket, code);
+      expect(
+        await teams.ack(other.socket, 'mesa:unirse', { v: 2, code, side: 'B' }),
+      ).toMatchObject({ ok: false });
+      await flag('new_tables', true);
+      expect((await teams.joinPeer(other, code, 'B')).me.seat).toBe('p1');
+
+      const { code: liveCode, next } = await teams.playingTable(
+        stack,
+        4,
+        peers,
+      );
+      await flag('team_tables', false);
+      const [p0, p1] = next;
+      const command = teams.command(p0, { type: 'truco' });
+      await stack.handle.db
+        .update(sessions)
+        .set({ expiresAt: new Date(0) })
+        .where(eq(sessions.userId, p0.identity.userId));
+      expect(await teams.ack(p0.socket, 'mesa:accion', command)).toMatchObject({
+        ok: false,
+      });
+      const grace = await teams.waitFor(
+        p1,
+        (snap) => snap.timers?.grace === true,
+      );
+      expect(grace.seq).toBe(0);
+      expect(await stack.handle.db.select().from(gameEvents)).toHaveLength(0);
+
+      await admin
+        .post(`/api/admin/usuarios/${p1.identity.userId}/ban`)
+        .set('x-csrf-token', csrf)
+        .send({ banned: true })
+        .expect(200);
+      const snapshotCount = p1.snapshots.length;
+      expect(
+        await teams.ack(p1.socket, 'mesa:unirse', { v: 2, code: liveCode }),
+      ).toMatchObject({ ok: false });
+      expect(p1.snapshots).toHaveLength(snapshotCount);
+      await teams.getMeta(stack, liveCode, p1.identity).expect(401);
+    } finally {
+      teams.disconnectPeers(peers);
+    }
   });
 });

@@ -169,8 +169,8 @@ function Terminos() {
   return (
     <LegalScreen title="Términos">
       <p>
-        Truquemos es truco argentino 1 vs. 1: contra la CPU en este dispositivo
-        o en línea con un amigo por enlace privado.
+        Truquemos es truco argentino contra la CPU en este dispositivo o en
+        línea en mesas privadas de dos, cuatro o seis personas.
       </p>
       <p>Sin apuestas ni premios. Sin chat libre: solo saludos predefinidos.</p>
       <p>
@@ -354,7 +354,7 @@ function Shell() {
           <p className="help-disclaimer">
             {mode === 'local'
               ? 'Juegan vos contra la CPU con estas reglas. La CPU solo ve sus cartas y lo que ya se jugó, igual que vos.'
-              : 'En línea jugás contra personas con estas mismas reglas. Nadie ve tus cartas hasta que las jugás.'}
+              : 'En línea jugás con personas en duelo, parejas o tríos. Hasta que jugás una carta, solo vos la ves.'}
           </p>
         </dialog>
 

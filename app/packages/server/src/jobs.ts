@@ -94,15 +94,13 @@ export function startJobSweeper(
   config: AppConfig,
   db: DbHandle['db'],
   sender: EmailSender,
-): () => void {
+): () => Promise<void> {
   void config;
   let stopped = false;
-  let running = false;
-  const tick = async (): Promise<void> => {
-    if (stopped || running) return;
-    running = true;
+  let running: Promise<void> | undefined;
+  const drain = async (): Promise<void> => {
     try {
-      for (let i = 0; i < 25; i++) {
+      for (let i = 0; i < 25 && !stopped; i++) {
         const more = await processNextJob(db, sender);
         if (!more) break;
       }
@@ -110,16 +108,20 @@ export function startJobSweeper(
       console.error(
         JSON.stringify({ msg: 'error en cola de jobs', err: String(err) }),
       );
-    } finally {
-      running = false;
     }
   };
-  const timer = setInterval(() => void tick(), 30_000);
+  const tick = () => {
+    running ??= drain().finally(() => {
+      running = undefined;
+    });
+  };
+  const timer = setInterval(tick, 30_000);
   timer.unref();
-  void tick();
-  return () => {
+  tick();
+  return async () => {
     stopped = true;
     clearInterval(timer);
+    await running;
   };
 }
 

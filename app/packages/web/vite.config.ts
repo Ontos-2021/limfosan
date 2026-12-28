@@ -29,6 +29,7 @@ function sinBarajaClasica(): Plugin {
 
 export default defineConfig({
   plugins: [react(), sinBarajaClasica()],
+  preview: { cors: false },
   server: {
     port: 5173,
     proxy: {

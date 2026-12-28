@@ -10,12 +10,13 @@ import {
   type MatchState,
   type PlayerId,
 } from '@limfosan/juego-truco';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull } from 'drizzle-orm';
 import type { Server as SocketServer } from 'socket.io';
 import type { AppConfig } from '../config.js';
 import {
   gameEvents,
   games,
+  sessions,
   tableSeats,
   tables,
   users,
@@ -24,15 +25,15 @@ import {
 import { bumpMetric } from '../metrics.js';
 import { buildSnapshot } from './views.js';
 
-const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-
-export function randomTableCode(): string {
-  let code = '';
-  for (let i = 0; i < 6; i++) {
-    code += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
-  }
-  return code;
-}
+import { getFlag } from '../flags.js';
+import {
+  insertTable,
+  ManagerError,
+  missingTable,
+  outdatedTable,
+  withTableLock,
+} from './runtime.js';
+import { TeamManager } from './team-manager.js';
 
 export interface SeatRuntime {
   seat: PlayerId;
@@ -88,14 +89,17 @@ export interface CommandOutcome {
  */
 export class MatchManager {
   private readonly matches = new Map<string, ActiveMatch>();
-  private readonly byCode = new Map<string, string>();
   private readonly loading = new Map<string, Promise<ActiveMatch>>();
   private io: SocketServer | null = null;
+  private stopped = false;
+  readonly teams: TeamManager;
 
   constructor(
     private readonly config: AppConfig,
     private readonly db: DbHandle['db'],
-  ) {}
+  ) {
+    this.teams = new TeamManager(config, db);
+  }
 
   attachIo(io: SocketServer): void {
     this.io = io;
@@ -106,25 +110,29 @@ export class MatchManager {
   async createTable(
     hostUserId: string,
   ): Promise<{ tableId: string; code: string }> {
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const code = randomTableCode();
-      try {
-        const [row] = await this.db
-          .insert(tables)
-          .values({ code, status: 'waiting', hostUserId })
-          .returning({ id: tables.id, code: tables.code });
-        await this.db.insert(tableSeats).values({
-          tableId: row.id,
-          seat: 'p0',
-          userId: hostUserId,
-        });
-        await bumpMetric(this.db, 'tables_created');
-        return { tableId: row.id, code: row.code };
-      } catch (err) {
-        if (!isUniqueViolation(err) || attempt === 4) throw err;
+    return this.db.transaction(async (tx) => {
+      if (!(await getFlag(tx, 'new_tables'))) {
+        throw new ManagerError(
+          'mesas_pausadas',
+          'Las mesas nuevas están pausadas.',
+        );
       }
-    }
-    throw new Error('No se pudo generar un código de mesa único.');
+      const row = await insertTable(tx, { hostUserId });
+      await tx
+        .insert(tableSeats)
+        .values({ tableId: row.id, seat: 'p0', userId: hostUserId });
+      await bumpMetric(tx, 'tables_created');
+      return { tableId: row.id, code: row.code };
+    });
+  }
+
+  async tableByCode(code: string) {
+    const [row] = await this.db
+      .select()
+      .from(tables)
+      .where(eq(tables.code, code));
+    if (!row) throw missingTable();
+    return row;
   }
 
   /** Une a un usuario a una mesa por código. Devuelve su asiento. */
@@ -133,13 +141,7 @@ export class MatchManager {
     userId: string,
     displayName: string,
   ): Promise<{ match: ActiveMatch; seat: PlayerId; rejoined: boolean }> {
-    const normalized = code.trim().toUpperCase();
-    const [row] = await this.db
-      .select()
-      .from(tables)
-      .where(eq(tables.code, normalized))
-      .limit(1);
-    if (!row) throw new ManagerError('mesa_no_existe', 'Esa mesa no existe.');
+    const row = await this.tableByCode(code.trim().toUpperCase());
     const match = await this.getOrLoad(row.id);
 
     return this.withLock(match, async () => {
@@ -156,6 +158,12 @@ export class MatchManager {
       if (match.seats.size >= 2) {
         throw new ManagerError('mesa_llena', 'La mesa ya tiene dos jugadores.');
       }
+      if (!(await getFlag(this.db, 'new_tables'))) {
+        throw new ManagerError(
+          'mesas_pausadas',
+          'Las mesas nuevas están pausadas.',
+        );
+      }
       const seat: PlayerId = match.seats.has('p0') ? 'p1' : 'p0';
       await this.db.insert(tableSeats).values({
         tableId: match.tableId,
@@ -170,9 +178,6 @@ export class MatchManager {
         reconnects: 0,
         socketIds: new Set(),
       });
-      if (match.seats.size === 2 && match.status === 'waiting') {
-        await this.startMatch(match);
-      }
       return { match, seat, rejoined: false };
     });
   }
@@ -195,20 +200,26 @@ export class MatchManager {
       .from(tables)
       .where(eq(tables.id, tableId))
       .limit(1);
-    if (!row) throw new ManagerError('mesa_no_existe', 'Esa mesa no existe.');
+    if (!row) throw missingTable();
+    if (
+      row.capacity !== 2 ||
+      !['waiting', 'playing', 'finished'].includes(row.status)
+    )
+      throw outdatedTable();
     const seatRows = await this.db
       .select()
       .from(tableSeats)
       .where(eq(tableSeats.tableId, tableId));
     const seats = new Map<PlayerId, SeatRuntime>();
     for (const s of seatRows) {
+      if (s.seat !== 'p0' && s.seat !== 'p1') throw outdatedTable();
       const [user] = await this.db
         .select({ displayName: users.displayName })
         .from(users)
         .where(eq(users.id, s.userId))
         .limit(1);
-      seats.set(s.seat as PlayerId, {
-        seat: s.seat as PlayerId,
+      seats.set(s.seat, {
+        seat: s.seat,
         userId: s.userId,
         name: user?.displayName ?? 'Jugador',
         online: false,
@@ -231,8 +242,20 @@ export class MatchManager {
         .from(games)
         .where(eq(games.tableId, tableId))
         .limit(1);
-      if (!game) throw new Error('Partida sin estado persistido.');
+      if (
+        !game ||
+        game.rulesVersion !== 'v1' ||
+        (game.state as Partial<MatchState> | null)?.rulesVersion !== 'v1'
+      )
+        throw outdatedTable();
       state = game.state as MatchState;
+      if (
+        !state.hand ||
+        !Array.isArray(state.hand.hands?.p0) ||
+        !Array.isArray(state.hand.hands?.p1) ||
+        (state.status !== 'playing' && state.status !== 'over')
+      )
+        throw outdatedTable();
       version = game.version;
       const stored = game.result as {
         winner?: PlayerId;
@@ -252,6 +275,11 @@ export class MatchManager {
           bySeat: state.lastEvent.by,
         };
       }
+      if (
+        (row.status === 'finished') !== Boolean(result) ||
+        (result && !seats.has(result.winner))
+      )
+        throw outdatedTable();
     }
     const match: ActiveMatch = {
       tableId: row.id,
@@ -279,26 +307,7 @@ export class MatchManager {
       : [];
     match.rematchNewCode = rematchRow?.code ?? null;
     this.matches.set(tableId, match);
-    this.byCode.set(row.code, tableId);
     return match;
-  }
-
-  getByCode(code: string): ActiveMatch | null {
-    const id = this.byCode.get(code.trim().toUpperCase());
-    return id ? (this.matches.get(id) ?? null) : null;
-  }
-
-  async getOrLoadByCode(code: string): Promise<ActiveMatch> {
-    const normalized = code.trim().toUpperCase();
-    const cached = this.getByCode(normalized);
-    if (cached) return cached;
-    const [row] = await this.db
-      .select({ id: tables.id })
-      .from(tables)
-      .where(eq(tables.code, normalized))
-      .limit(1);
-    if (!row) throw new ManagerError('mesa_no_existe', 'Esa mesa no existe.');
-    return this.getOrLoad(row.id);
   }
 
   roomFor(code: string): string {
@@ -313,6 +322,7 @@ export class MatchManager {
     userId: string,
     commandId: string,
     action: Action,
+    socketId: string,
   ): Promise<CommandOutcome> {
     const match = await this.getOrLoad(tableId);
     return this.withLock(match, async () => {
@@ -320,7 +330,8 @@ export class MatchManager {
         return { ok: false, error: 'La partida no está en curso.' };
       }
       const seat = this.seatOf(match, userId);
-      if (!seat) return { ok: false, error: 'No estás sentado en esta mesa.' };
+      if (!seat || !match.seats.get(seat)?.socketIds.has(socketId))
+        return { ok: false, error: 'No estás sentado en esta mesa.' };
 
       // Idempotencia: commandId repetido = mismo resultado, sin duplicar.
       const [existing] = await this.db
@@ -378,12 +389,21 @@ export class MatchManager {
         .update(tableSeats)
         .set({ lastSeenAt: new Date(), leftAt: null })
         .where(and(eq(tableSeats.tableId, tableId), eq(tableSeats.seat, seat)));
+      if (
+        match.status === 'waiting' &&
+        match.seats.size === 2 &&
+        [...match.seats.values()].every((member) => member.online) &&
+        (await this.duelPresent(match))
+      ) {
+        await this.startMatch(match);
+        return match;
+      }
       if (wasOffline && match.status === 'playing') {
         // Solo cuenta como "reconexión" si volvés tras dejar tu turno
         // colgado (había gracia armada): entrar por primera vez no cuenta.
         const hadGrace = match.graceSeat === seat;
-        this.clearGrace(match);
         if (hadGrace) {
+          this.clearGrace(match);
           runtime.reconnects += 1;
           await this.db
             .update(tableSeats)
@@ -397,7 +417,8 @@ export class MatchManager {
           }
         }
       }
-      this.armTimers(match);
+      if (match.status === 'playing' && !match.turnTimer && !match.graceTimer)
+        this.armTimers(match);
       this.broadcast(match);
       return match;
     });
@@ -409,8 +430,9 @@ export class MatchManager {
     socketId: string,
   ): Promise<void> {
     const match = this.matches.get(tableId);
-    if (!match) return;
+    if (this.stopped || !match) return;
     await this.withLock(match, async () => {
+      if (this.stopped) return;
       const seat = this.seatOf(match, userId);
       if (!seat) return;
       const runtime = match.seats.get(seat) as SeatRuntime;
@@ -440,11 +462,13 @@ export class MatchManager {
   async leave(
     tableId: string,
     userId: string,
+    socketId: string,
   ): Promise<'waiting' | 'playing' | 'finished'> {
     const match = await this.getOrLoad(tableId);
     return this.withLock(match, async () => {
       const seat = this.seatOf(match, userId);
-      if (!seat) return match.status;
+      if (!seat || !match.seats.get(seat)?.socketIds.has(socketId))
+        return match.status;
       if (match.status === 'playing') {
         await this.forfeit(match, seat, 'abandonó la mesa');
         return match.status;
@@ -466,6 +490,7 @@ export class MatchManager {
   async voteRematch(
     tableId: string,
     userId: string,
+    socketId: string,
   ): Promise<{ newCode: string | null }> {
     const match = await this.getOrLoad(tableId);
     return this.withLock(match, async () => {
@@ -473,53 +498,58 @@ export class MatchManager {
         throw new ManagerError('sin_terminar', 'La partida sigue en curso.');
       }
       const seat = this.seatOf(match, userId);
-      if (!seat)
+      if (!seat || !match.seats.get(seat)?.socketIds.has(socketId))
         throw new ManagerError('sin_asiento', 'Sin asiento en esta mesa.');
       if (match.rematchNewCode) return { newCode: match.rematchNewCode };
-      match.rematchVotes.add(seat);
+      if (!(await getFlag(this.db, 'new_tables'))) {
+        throw new ManagerError(
+          'mesas_pausadas',
+          'Las mesas nuevas están pausadas.',
+        );
+      }
+      const votes = new Set(match.rematchVotes).add(seat);
+      if (votes.size >= 2 && match.seats.size >= 2) {
+        const members = [...match.seats.values()];
+        const seed = randomInt(1, 2147483647);
+        const row = await this.db.transaction(async (tx) => {
+          const row = await insertTable(tx, {
+            hostUserId: members[0].userId,
+            status: 'playing',
+          });
+          await tx.insert(tableSeats).values(
+            members.map(({ seat, userId }) => ({
+              tableId: row.id,
+              seat,
+              userId,
+            })),
+          );
+          await tx.insert(games).values({
+            tableId: row.id,
+            state: createMatch(seed),
+            rulesVersion: 'v1',
+            seed,
+          });
+          await tx
+            .update(tables)
+            .set({ newTableId: row.id, rematchVotes: [...votes] })
+            .where(eq(tables.id, tableId));
+          await bumpMetric(tx, 'tables_created');
+          return row;
+        });
+        match.rematchVotes = votes;
+        match.rematchNewCode = row.code;
+        this.broadcast(match);
+        this.io?.to(this.room(match)).emit('mesa:revancha-lista', {
+          code: row.code,
+          fromCode: match.code,
+        });
+        return { newCode: row.code };
+      }
       await this.db
         .update(tables)
-        .set({ rematchVotes: [...match.rematchVotes] })
+        .set({ rematchVotes: [...votes] })
         .where(eq(tables.id, tableId));
-      if (match.rematchVotes.size >= 2 && match.seats.size >= 2) {
-        const seats = [...match.seats.values()];
-        // Nueva mesa con los mismos jugadores y asientos.
-        for (let attempt = 0; attempt < 5; attempt++) {
-          const code = randomTableCode();
-          try {
-            const [row] = await this.db
-              .insert(tables)
-              .values({ code, status: 'waiting', hostUserId: seats[0].userId })
-              .returning({ id: tables.id, code: tables.code });
-            for (const s of seats) {
-              await this.db.insert(tableSeats).values({
-                tableId: row.id,
-                seat: s.seat,
-                userId: s.userId,
-              });
-            }
-            await this.db
-              .update(tables)
-              .set({
-                newTableId: row.id,
-                rematchVotes: [...match.rematchVotes],
-              })
-              .where(eq(tables.id, tableId));
-            match.rematchNewCode = code;
-            await bumpMetric(this.db, 'tables_created');
-            const fresh = await this.getOrLoad(row.id);
-            await this.withLock(fresh, async () => {
-              await this.startMatch(fresh);
-            });
-            this.broadcast(match);
-            this.io?.to(this.room(match)).emit('mesa:revancha-lista', { code });
-            return { newCode: code };
-          } catch (err) {
-            if (!isUniqueViolation(err) || attempt === 4) throw err;
-          }
-        }
-        throw new Error('No se pudo crear la mesa de revancha.');
-      }
+      match.rematchVotes = votes;
       this.broadcast(match);
       return { newCode: null };
     });
@@ -527,23 +557,65 @@ export class MatchManager {
 
   /* ------------------------- internas ------------------------- */
 
+  private async duelPresent(match: ActiveMatch): Promise<boolean> {
+    const entries = [...match.seats.values()].map((member) =>
+      [...member.socketIds].flatMap((id) => {
+        const socket = this.io?.sockets.sockets.get(id);
+        const { binding, userId, sessionId } = socket?.data ?? {};
+        return socket?.connected &&
+          binding?.id === match.tableId &&
+          userId === member.userId &&
+          typeof sessionId === 'string'
+          ? [{ socket, sessionId }]
+          : [];
+      }),
+    );
+    if (entries.some((sockets) => sockets.length === 0)) return false;
+    const ids = [
+      ...new Set(
+        entries.flatMap((entry) => entry.map(({ sessionId }) => sessionId)),
+      ),
+    ];
+    const valid = await this.db
+      .select({ id: sessions.id })
+      .from(sessions)
+      .innerJoin(users, eq(users.id, sessions.userId))
+      .where(
+        and(
+          inArray(sessions.id, ids),
+          gt(sessions.expiresAt, new Date()),
+          isNull(users.bannedAt),
+        ),
+      );
+    return entries.every((sockets) =>
+      sockets.some(
+        ({ socket, sessionId }) =>
+          socket.connected &&
+          socket.data.binding?.id === match.tableId &&
+          valid.some(({ id }) => id === sessionId),
+      ),
+    );
+  }
+
   private async startMatch(match: ActiveMatch): Promise<void> {
     const seed = randomInt(1, 2147483647);
     const state = createMatch(seed);
+    await this.db.transaction(async (tx) => {
+      await tx.insert(games).values({
+        tableId: match.tableId,
+        state,
+        version: 0,
+        rulesVersion: 'v1',
+        seed,
+      });
+      await tx
+        .update(tables)
+        .set({ status: 'playing' })
+        .where(eq(tables.id, match.tableId));
+    });
     match.state = state;
     match.version = 0;
     match.status = 'playing';
-    await this.db.insert(games).values({
-      tableId: match.tableId,
-      state: state as unknown as Record<string, unknown>,
-      version: 0,
-      rulesVersion: 'v1',
-      seed,
-    });
-    await this.db
-      .update(tables)
-      .set({ status: 'playing' })
-      .where(eq(tables.id, match.tableId));
     this.armTimers(match);
     this.broadcast(match);
   }
@@ -559,49 +631,41 @@ export class MatchManager {
     },
   ): Promise<void> {
     const seq = match.version + 1;
-    try {
-      await this.db.transaction(async (tx) => {
-        await tx.insert(gameEvents).values({
-          tableId: match.tableId,
-          seq,
-          commandId: op.commandId,
-          actor: op.actor,
-          action: op.action as unknown as Record<string, unknown>,
-          server: op.server,
-        });
-        const finished = op.next.status === 'over';
-        await tx
-          .update(games)
-          .set({
-            state: op.next as unknown as Record<string, unknown>,
-            version: seq,
-            updatedAt: new Date(),
-            ...(finished
-              ? {
-                  result: {
-                    winner: op.next.winner,
-                    scores: op.next.scores,
-                    reason: 'puntos',
-                    bySeat: op.actor,
-                  },
-                }
-              : {}),
-          })
-          .where(eq(games.tableId, match.tableId));
-        if (finished) {
-          await tx
-            .update(tables)
-            .set({ status: 'finished', finishedAt: new Date() })
-            .where(eq(tables.id, match.tableId));
-        }
+    await this.db.transaction(async (tx) => {
+      await tx.insert(gameEvents).values({
+        tableId: match.tableId,
+        seq,
+        commandId: op.commandId,
+        actor: op.actor,
+        action: op.action as unknown as Record<string, unknown>,
+        server: op.server,
       });
-    } catch (err) {
-      if (isUniqueViolation(err)) {
-        // Carrera perdida contra un reintento con el mismo commandId.
-        return;
+      const finished = op.next.status === 'over';
+      await tx
+        .update(games)
+        .set({
+          state: op.next as unknown as Record<string, unknown>,
+          version: seq,
+          updatedAt: new Date(),
+          ...(finished
+            ? {
+                result: {
+                  winner: op.next.winner,
+                  scores: op.next.scores,
+                  reason: 'puntos',
+                  bySeat: op.actor,
+                },
+              }
+            : {}),
+        })
+        .where(eq(games.tableId, match.tableId));
+      if (finished) {
+        await tx
+          .update(tables)
+          .set({ status: 'finished', finishedAt: new Date() })
+          .where(eq(tables.id, match.tableId));
       }
-      throw err;
-    }
+    });
     match.state = op.next;
     match.version = seq;
     if (op.next.status === 'over' && op.next.winner) {
@@ -637,6 +701,7 @@ export class MatchManager {
   }
 
   private armTimers(match: ActiveMatch): void {
+    if (this.stopped) return;
     this.clearTurnTimer(match);
     if (match.status !== 'playing') return;
     // Si el que debe actuar está desconectado, manda la gracia, no el turno.
@@ -710,17 +775,19 @@ export class MatchManager {
   }
 
   private armGrace(match: ActiveMatch, seat: PlayerId): void {
-    if (match.graceTimer && match.graceSeat === seat) return;
+    if (this.stopped || (match.graceTimer && match.graceSeat === seat)) return;
     this.clearGrace(match);
     match.graceSeat = seat;
-    match.graceTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
       void this.withLock(match, async () => {
+        if (match.graceTimer !== timer) return;
         const runtime = match.seats.get(seat);
         if (!runtime || runtime.online || match.status !== 'playing') return;
         await this.forfeit(match, seat, 'se agotó el tiempo de reconexión');
       });
     }, this.config.graceSeconds * 1000);
-    match.graceTimer.unref?.();
+    timer.unref?.();
+    match.graceTimer = timer;
   }
 
   private async forfeit(
@@ -774,52 +841,24 @@ export class MatchManager {
     return `mesa:${match.code}`;
   }
 
-  /** Emite a cada socket SU vista filtrada (nunca la mano ajena). */
+  /** Emite la vista del duelo por vínculo vigente. */
   broadcast(match: ActiveMatch): void {
-    const io = this.io;
-    if (!io) return;
-    void io
-      .in(this.room(match))
-      .fetchSockets()
-      .then((sockets) => {
-        for (const socket of sockets) {
-          const seat = socket.data['seat'] as PlayerId | undefined;
-          if (seat !== 'p0' && seat !== 'p1') continue;
-          socket.emit(
-            'mesa:estado',
-            buildSnapshot(
-              {
-                code: match.code,
-                status: match.status,
-                seq: match.version,
-                state: match.state,
-                seats: [...match.seats.values()].map((s) => ({
-                  seat: s.seat,
-                  name: s.name,
-                  online: s.online,
-                })),
-                result: this.resultView(match),
-                timers:
-                  match.turnKind && match.turnDeadlineAt
-                    ? {
-                        kind: match.turnKind,
-                        seat: this.actorToMove(match),
-                        deadlineAt: match.turnDeadlineAt,
-                      }
-                    : null,
-                rematchVotes: [...match.rematchVotes],
-                rematchNewCode: match.rematchNewCode,
-              },
-              seat,
-            ),
-          );
+    if (!this.io) return;
+    for (const member of match.seats.values()) {
+      for (const id of member.socketIds) {
+        const socket = this.io.sockets.sockets.get(id);
+        const binding = socket?.data.binding;
+        if (
+          socket?.connected &&
+          binding?.id === match.tableId &&
+          binding.seat === member.seat &&
+          binding.capacity === 2 &&
+          socket.data.userId === member.userId
+        ) {
+          socket.emit('mesa:estado', this.snapshotFor(match, member.seat));
         }
-      })
-      .catch((err) => {
-        console.error(
-          JSON.stringify({ msg: 'error en broadcast', err: String(err) }),
-        );
-      });
+      }
+    }
   }
 
   snapshotFor(match: ActiveMatch, seat: PlayerId) {
@@ -857,12 +896,7 @@ export class MatchManager {
 
   /** Ejecuta fn con el mutex de la mesa. */
   async withLock<T>(match: ActiveMatch, fn: () => Promise<T>): Promise<T> {
-    const run = match.chain.then(fn, fn);
-    match.chain = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
+    return withTableLock(match, fn);
   }
 
   private humanize(code: string): string {
@@ -882,35 +916,23 @@ export class MatchManager {
 
   /** Solo pruebas: vacía el registro en memoria (simula reinicio). */
   clearMemoryForTests(): void {
+    this.teams.clearMemory();
     for (const match of this.matches.values()) {
       this.clearTurnTimer(match);
       this.clearGrace(match);
     }
     this.matches.clear();
-    this.byCode.clear();
   }
 
-  shutdown(): void {
+  async shutdown(): Promise<void> {
+    this.stopped = true;
     for (const match of this.matches.values()) {
       this.clearTurnTimer(match);
       this.clearGrace(match);
     }
+    await Promise.all([
+      this.teams.shutdown(),
+      ...Array.from(this.matches.values(), ({ chain }) => chain),
+    ]);
   }
-}
-
-export class ManagerError extends Error {
-  readonly code: string;
-  constructor(code: string, message: string) {
-    super(message);
-    this.code = code;
-  }
-}
-
-function isUniqueViolation(err: unknown): boolean {
-  return (
-    typeof err === 'object' &&
-    err !== null &&
-    'code' in err &&
-    (err as { code?: unknown }).code === '23505'
-  );
 }

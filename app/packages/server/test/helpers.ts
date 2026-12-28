@@ -15,12 +15,7 @@ import { LogEmailSender } from '../src/email.js';
 import { MatchManager } from '../src/game/manager.js';
 import { attachRooms } from '../src/game/rooms.js';
 
-export function testDatabaseUrl(): string {
-  return (
-    process.env['TEST_DATABASE_URL'] ??
-    'postgres://truco:truco@127.0.0.1:5433/truco_test'
-  );
-}
+import { testDatabaseUrl } from './test-database.js';
 
 export interface TestStack {
   config: AppConfig;
@@ -61,11 +56,19 @@ export function testConfig(overrides: Record<string, string> = {}): AppConfig {
  */
 export async function createTestStack(
   overrides: Record<string, string> = {},
+  reset = true,
 ): Promise<TestStack> {
   const config = testConfig(overrides);
+  return startTestStack(config, reset);
+}
+
+export async function startTestStack(
+  config: AppConfig,
+  reset = false,
+): Promise<TestStack> {
   const handle = createDb(config.databaseUrl);
   await migrateDb(handle.db);
-  await truncateAll(handle);
+  if (reset) await truncateAll(handle);
   const sender = new LogEmailSender();
   const manager = new MatchManager(config, handle.db);
   const app = createApp(config, { db: handle, sender, manager });
@@ -83,18 +86,7 @@ export async function createTestStack(
     http,
     url: `http://127.0.0.1:${port}`,
     close: async () => {
-      manager.shutdown();
-      // Deja que los 'disconnect' pendientes se procesen con el pool abierto.
-      await new Promise((r) => setTimeout(r, 300));
       await rooms.close();
-      await new Promise<void>((resolve) => {
-        // io.close() puede haber cerrado ya el servidor HTTP.
-        if (!http.listening) {
-          resolve();
-          return;
-        }
-        http.close(() => resolve());
-      });
       await closeDb(handle);
     },
   };
