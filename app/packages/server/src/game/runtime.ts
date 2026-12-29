@@ -26,6 +26,13 @@ export function noSeat(): ManagerError {
   return new ManagerError('sin_asiento', 'Primero unite a una mesa.');
 }
 
+export function invalidSession(): ManagerError {
+  return new ManagerError(
+    'sesion_vencida',
+    'Tu sesión venció. Recargá la página.',
+  );
+}
+
 export async function withTableLock<T>(
   owner: { chain: Promise<void> },
   fn: () => Promise<T>,

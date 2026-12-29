@@ -144,13 +144,51 @@ export const CreateTableSchema = z.union([
   z.object({ capacity: TeamCapacitySchema, side: TeamSchema }).strict(),
 ]);
 
-export const JoinTableSchema = z
-  .object({
-    code: TableCodeSchema,
-    v: z.union([z.literal(1), z.literal(2)]).optional(),
-    side: TeamSchema.optional(),
-  })
-  .strict();
+const JoinTeamSchema = z.discriminatedUnion('intent', [
+  z
+    .object({
+      code: TableCodeSchema,
+      v: z.literal(2),
+      intent: z.literal('resume'),
+    })
+    .strict(),
+  z
+    .object({
+      code: TableCodeSchema,
+      v: z.literal(2),
+      intent: z.literal('enter'),
+      side: TeamSchema,
+    })
+    .strict(),
+]);
+
+export const JoinTableSchema = z.union([
+  z
+    .object({
+      code: TableCodeSchema,
+      v: z.union([z.literal(1), z.literal(2)]).optional(),
+    })
+    .strict(),
+  JoinTeamSchema,
+]);
+
+export const TeamExitSchema = z.discriminatedUnion('intent', [
+  z
+    .object({
+      code: TableCodeSchema,
+      intent: z.literal('leave'),
+      phase: z.enum(['waiting', 'finished', 'cancelled']),
+    })
+    .strict(),
+  z
+    .object({
+      code: TableCodeSchema,
+      intent: z.literal('forfeit'),
+      phase: z.literal('playing'),
+      confirmed: z.literal(true),
+    })
+    .strict(),
+]);
 
 export const ChangeTeamSchema = z
   .object({
@@ -186,5 +224,7 @@ export const TeamCommandSchema = z
 
 export type CreateTableInput = z.infer<typeof CreateTableSchema>;
 export type JoinTableInput = z.infer<typeof JoinTableSchema>;
+export type JoinTeamInput = z.infer<typeof JoinTeamSchema>;
+export type TeamExitInput = z.infer<typeof TeamExitSchema>;
 export type ChangeTeamInput = z.infer<typeof ChangeTeamSchema>;
 export type TeamCommandInput = z.infer<typeof TeamCommandSchema>;

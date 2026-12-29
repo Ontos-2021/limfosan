@@ -11,7 +11,7 @@ export function TeamChoice({
   cupos,
   disabled,
 }: {
-  side: Team;
+  side: Team | null;
   onChange: (side: Team) => void;
   cupos?: Record<Team, number>;
   disabled?: boolean;

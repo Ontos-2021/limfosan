@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { parse, serialize } from 'cookie';
-import { eq } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull } from 'drizzle-orm';
 import type { NextFunction, Request, Response } from 'express';
 import type { AppConfig } from '../config.js';
 import { sessions, users, type DbHandle } from '../db/index.js';
@@ -89,6 +89,29 @@ export async function loadAuth(
       .where(eq(users.id, user.id));
   }
   return { user, session };
+}
+
+/** Consulta de acceso para destinatarios de mesa, sin actualizar su actividad. */
+export function tableSessions(
+  db: Pick<DbHandle['db'], 'select'>,
+  ids: string[],
+) {
+  return db
+    .select({
+      id: sessions.id,
+      userId: users.id,
+      name: users.displayName,
+      expiresAt: sessions.expiresAt,
+    })
+    .from(sessions)
+    .innerJoin(users, eq(users.id, sessions.userId))
+    .where(
+      and(
+        inArray(sessions.id, ids),
+        gt(sessions.expiresAt, new Date()),
+        isNull(users.bannedAt),
+      ),
+    );
 }
 
 export async function destroySession(

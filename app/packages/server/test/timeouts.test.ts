@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { inspect } from 'node:util';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ActionAck, JoinResult, MatchSnapshot } from '@limfosan/shared';
 import { ioClient, request, type ClientSocket } from './helpers.js';
 import { createTestStack, type TestStack } from './helpers.js';
 import { cardWeight } from '@limfosan/juego-truco';
 import { eq } from 'drizzle-orm';
-import { gameEvents, games } from '../src/db/index.js';
+import { gameEvents, games, tableSeats } from '../src/db/index.js';
 import { setFlag } from '../src/flags.js';
 import * as teams from './team-fixtures.js';
 
@@ -182,19 +183,180 @@ describe('timeouts de turno y gracia', () => {
       const socketId = sa.id!;
       expect(match.state.hand.toPlay).toBe(actor.seat);
       expect(actor.socketIds.has(socketId)).toBe(true);
-      expect(match.turnTimer).not.toBeNull();
+      expect(match.clock).toMatchObject({ kind: 'play', seat: 'p0' });
+      expect(match.timer).not.toBeNull();
 
       await stack.manager.shutdown();
       await stack.manager.socketLeft(id, actor.userId, socketId);
 
-      expect(match.turnTimer).toBeNull();
-      expect(match.graceTimer).toBeNull();
+      expect(match.timer).toBeNull();
+      expect(match.clock?.kind).toBe('play');
+    } finally {
+      sa.disconnect();
+      sb.disconnect();
+    }
+  });
+
+  it.each([
+    ['turno', 'antes'],
+    ['gracia', 'antes'],
+    ['turno', 'después'],
+    ['gracia', 'después'],
+  ] as const)(
+    'el reloj de %s del duelo se recupera de un error %s de confirmar sin registrar datos privados',
+    async (kind, failure) => {
+      stack = await createTestStack(
+        kind === 'turno' ? { TURN_PLAY_SECONDS: '1' } : { GRACE_SECONDS: '1' },
+      );
+      const ca = await guestCookie(stack, 'Reloj actor');
+      const cb = await guestCookie(stack, 'Reloj rival');
+      const code = await createTable(stack, ca);
+      const sa = await connect(stack.url, ca);
+      const sb = await connect(stack.url, cb);
+      const snapshots: MatchSnapshot[] = [];
+      sb.on('mesa:estado', (snap: MatchSnapshot) => snapshots.push(snap));
+      try {
+        await emitAck(sa, 'mesa:unirse', { code });
+        await emitAck(sb, 'mesa:unirse', { code });
+        const fault = failNextTransaction(stack, failure === 'después');
+        try {
+          if (kind === 'gracia') sa.disconnect();
+          await fault.injected;
+          await expect.poll(() => fault.log.mock.calls.length).toBe(1);
+          await expect
+            .poll(() => snapshots.at(-1)?.[kind === 'turno' ? 'seq' : 'result'])
+            .toEqual(
+              kind === 'turno'
+                ? 1
+                : {
+                    winner: 'p1',
+                    bySeat: 'p0',
+                    reason: 'abandono',
+                    scores: { p0: 0, p1: 0 },
+                  },
+            );
+          const db = stack.handle.db;
+          const [row] = await db.select().from(games);
+          const events = await db.select().from(gameEvents);
+          if (kind === 'turno') {
+            expect(row.version).toBe(1);
+            expect(events).toMatchObject([
+              { seq: 1, actor: 'p0', server: true },
+            ]);
+          } else {
+            expect(row.version).toBe(0);
+            expect(row.result).toMatchObject({
+              winner: 'p1',
+              reason: 'abandono',
+              bySeat: 'p0',
+            });
+            expect(events).toEqual([]);
+          }
+          expect(fault.transaction).toHaveBeenCalledTimes(
+            failure === 'antes' ? 2 : 1,
+          );
+          fault.expectPrivate();
+        } finally {
+          fault.restore();
+        }
+      } finally {
+        sa.disconnect();
+        sb.disconnect();
+      }
+    },
+  );
+
+  it('la cola de socket recupera un saludo sin registrar el error privado de la sesión', async () => {
+    stack = await createTestStack();
+    const ca = await guestCookie(stack, 'Saludo actor');
+    const cb = await guestCookie(stack, 'Saludo rival');
+    const code = await createTable(stack, ca);
+    const sa = await connect(stack.url, ca);
+    const sb = await connect(stack.url, cb);
+    try {
+      await emitAck(sa, 'mesa:unirse', { code });
+      await emitAck(sb, 'mesa:unirse', { code });
+      const inbox = vi.fn();
+      sb.on('mesa:saludo', inbox);
+      const log = vi
+        .spyOn(console, 'error')
+        .mockImplementation(() => undefined);
+      const failed = vi
+        .spyOn(stack.handle.db, 'select')
+        .mockImplementationOnce(() => {
+          throw privateDatabaseError();
+        });
+      try {
+        sa.emit('mesa:saludo', { text: '¡Suerte!' });
+        await expect.poll(() => log.mock.calls.length).toBe(1);
+        sa.emit('mesa:saludo', { text: '¡Buena mano!' });
+        await expect
+          .poll(() => inbox.mock.calls)
+          .toEqual([[{ from: 'Saludo actor', text: '¡Buena mano!' }]]);
+        expectPrivateError(log.mock.calls, inbox.mock.calls);
+      } finally {
+        failed.mockRestore();
+        log.mockRestore();
+      }
     } finally {
       sa.disconnect();
       sb.disconnect();
     }
   });
 });
+
+const privateMarkers = ['sesion-sintetica-privada', 'mano-sintetica-privada'];
+
+function privateDatabaseError() {
+  return Object.assign(
+    new Error(privateMarkers[0], { cause: new Error(privateMarkers[1]) }),
+    {
+      code: 'XX000',
+      query: privateMarkers[0],
+      params: privateMarkers,
+      detail: privateMarkers[1],
+    },
+  );
+}
+
+function expectPrivateError(...output: unknown[]) {
+  const rendered = inspect(output, { depth: null });
+  for (const marker of privateMarkers) expect(rendered).not.toContain(marker);
+}
+
+function failNextTransaction(stack: TestStack, afterCommit = false) {
+  const db = stack.handle.db;
+  const real = db.transaction.bind(db);
+  const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  let signal!: () => void;
+  const injected = new Promise<void>((resolve) => {
+    signal = resolve;
+  });
+  const transaction = vi
+    .spyOn(db, 'transaction')
+    .mockImplementationOnce(async (work, config) => {
+      if (afterCommit) {
+        await real(work, config);
+        signal();
+        throw privateDatabaseError();
+      }
+      return real(async (tx) => {
+        await work(tx);
+        signal();
+        throw privateDatabaseError();
+      }, config);
+    });
+  return {
+    log,
+    transaction,
+    injected,
+    expectPrivate: () => expectPrivateError(log.mock.calls),
+    restore() {
+      transaction.mockRestore();
+      log.mockRestore();
+    },
+  };
+}
 
 describe('C03/C09/C10/C11 · tiempo de equipos', () => {
   async function withTable(
@@ -223,7 +385,7 @@ describe('C03/C09/C10/C11 · tiempo de equipos', () => {
       await teams.joinPeer(a, code);
       await teams.joinPeer(b, code, 'B');
       await teams.joinPeer(tab, code);
-      await teams.ack(b.socket, 'mesa:salir');
+      await teams.leavePeer(b, 'waiting');
       await teams.waitFor(a, (snap) => snap.seats.length === 1);
       const retained = tab.inbox.length;
       expect(
@@ -252,10 +414,190 @@ describe('C03/C09/C10/C11 · tiempo de equipos', () => {
       );
       peers.push(newArrival);
       expect((await teams.joinPeer(newArrival, code, 'B')).me.seat).toBe('p1');
-      await teams.ack(a.socket, 'mesa:salir');
-      await teams.ack(newArrival.socket, 'mesa:salir');
+      await teams.leavePeer(a, 'waiting');
+      await teams.leavePeer(newArrival, 'waiting');
       expect((await teams.dbTable(stack, code)).status).toBe('cancelled');
       expect(await stack.handle.db.select().from(games)).toHaveLength(0);
+    }));
+
+  it.each(['vencimiento', 'otra pestaña'] as const)(
+    'tras un cambio de equipo y perder la reserva por %s, recuperar exige una nueva elección',
+    (loss) =>
+      withTable({}, async (stack, peers) => {
+        const host = await teams.connectPeer(
+          stack,
+          await teams.guest(stack, 'Conserva la espera'),
+        );
+        const other = await teams.connectPeer(
+          stack,
+          await teams.guest(stack, 'Cambia y vuelve'),
+        );
+        peers.push(host, other);
+        const code = await teams.teamTable(stack, host.identity, 4);
+        await teams.joinPeer(host, code);
+        expect((await teams.joinPeer(other, code, 'A')).me.side).toBe('A');
+        const moved = await teams.ack<JoinResult>(
+          other.socket,
+          'mesa:cambiar-equipo',
+          { code, side: 'B' },
+        );
+        expect(moved).toMatchObject({
+          ok: true,
+          snapshot: { me: { side: 'B' } },
+        });
+        const tab = await teams.connectPeer(stack, other.identity);
+        peers.push(tab);
+        expect((await teams.joinPeer(tab, code)).me.side).toBe('B');
+        if (loss === 'vencimiento') {
+          other.socket.disconnect();
+          tab.socket.disconnect();
+          await teams.waitFor(host, (snap) =>
+            snap.seats.some(
+              ({ seat, online, reservedUntil }) =>
+                seat === 'p1' && !online && reservedUntil !== null,
+            ),
+          );
+          await stack.handle.db
+            .update(tableSeats)
+            .set({ reservedUntil: new Date(0) })
+            .where(eq(tableSeats.userId, other.identity.userId));
+        } else {
+          expect(
+            await teams.ack<ActionAck>(tab.socket, 'mesa:salir-equipo', {
+              code,
+              phase: 'waiting',
+              intent: 'leave',
+            }),
+          ).toEqual({ ok: true });
+        }
+        const back = await teams.connectPeer(stack, other.identity);
+        peers.push(back);
+        const resumed = await teams.ack<JoinResult>(
+          back.socket,
+          'mesa:unirse',
+          { code, v: 2, intent: 'resume' },
+        );
+        expect(resumed).toMatchObject({ ok: false, code: 'sin_reserva' });
+        expect(resumed.snapshot).toBeUndefined();
+        const outdated = await teams.ack<JoinResult>(
+          back.socket,
+          'mesa:unirse',
+          { code, v: 2, side: 'A' },
+        );
+        expect(outdated.ok).toBe(false);
+        expect(back.inbox).toEqual([]);
+        expect(await teams.dbSeats(stack, code)).toHaveLength(1);
+        expect(
+          (await teams.getMeta(stack, code, other.identity).expect(200)).body,
+        ).toMatchObject({
+          seated: false,
+          availability: 'open',
+          cupos: { A: 1, B: 2 },
+        });
+        const chosen = await teams.ack<JoinResult>(back.socket, 'mesa:unirse', {
+          code,
+          v: 2,
+          intent: 'enter',
+          side: 'B',
+        });
+        expect(chosen).toMatchObject({
+          ok: true,
+          snapshot: { me: { side: 'B', seat: 'p1' }, hand: null },
+        });
+        expect(await teams.dbSeats(stack, code)).toHaveLength(2);
+      }),
+  );
+
+  it.each(['antes', 'después'] as const)(
+    'el reloj de equipos recupera la misma decisión tras un error %s de confirmar',
+    (failure) =>
+      withTable({ TURN_PLAY_SECONDS: '1' }, async (stack, peers) => {
+        const { next } = await teams.playingTable(stack, 4, peers);
+        const fault = failNextTransaction(stack, failure === 'después');
+        try {
+          await fault.injected;
+          await expect.poll(() => fault.log.mock.calls.length).toBe(1);
+          const resumed = await teams.waitFor(next[1], (snap) => snap.seq >= 1);
+          expect(resumed.seq).toBe(1);
+          expect(await stack.handle.db.select().from(gameEvents)).toMatchObject(
+            [{ seq: 1, server: true, actor: 'p0' }],
+          );
+          expect(fault.transaction).toHaveBeenCalledTimes(2);
+          fault.expectPrivate();
+        } finally {
+          fault.restore();
+        }
+      }),
+  );
+
+  it('la desconexión de equipos se reconcilia luego de revertir una escritura privada', () =>
+    withTable({}, async (stack, peers) => {
+      const { next } = await teams.playingTable(stack, 4, peers);
+      const fault = failNextTransaction(stack);
+      try {
+        next[0].socket.disconnect();
+        await expect.poll(() => fault.log.mock.calls.length).toBe(1);
+        const resumed = await teams.waitFor(
+          next[1],
+          (snap) => snap.timers?.grace === true,
+        );
+        expect(resumed.timers).toMatchObject({ seat: 'p0', grace: true });
+        expect(resumed.seq).toBe(0);
+        expect(await stack.handle.db.select().from(gameEvents)).toEqual([]);
+        expect(fault.transaction).toHaveBeenCalledTimes(2);
+        fault.expectPrivate();
+      } finally {
+        fault.restore();
+      }
+    }));
+
+  it('una salida obsoleta se rechaza antes de que el reloj resuelva la gracia vencida', () =>
+    withTable({}, async (stack, peers) => {
+      const { code, next } = await teams.playingTable(stack, 4, peers);
+      const [actor, watcher] = next;
+      actor.socket.disconnect();
+      await teams.waitFor(watcher, (snap) => snap.timers?.grace === true);
+      const db = stack.handle.db;
+      const id = (await teams.dbTable(stack, code)).id;
+      const [row] = await db.select().from(games).where(eq(games.tableId, id));
+      const state = row.state as { clock: object };
+      await db
+        .update(games)
+        .set({ state: { ...state, clock: { ...state.clock, deadlineAt: 1 } } })
+        .where(eq(games.tableId, id));
+
+      const before = watcher.snapshots.length;
+      expect(
+        await teams.ack<ActionAck>(watcher.socket, 'mesa:salir-equipo', {
+          code,
+          phase: 'waiting',
+          intent: 'leave',
+        }),
+      ).toMatchObject({ ok: false });
+      expect(watcher.snapshots[before]).toMatchObject({
+        seq: 0,
+        result: null,
+        table: { status: 'playing' },
+      });
+      const result = await teams.waitFor(
+        watcher,
+        (snap) => snap.result !== null,
+      );
+      expect(result.result).toMatchObject({
+        reason: 'abandono',
+        cause: 'gracia',
+        bySeat: 'p0',
+      });
+      expect(
+        await db.select().from(gameEvents).where(eq(gameEvents.tableId, id)),
+      ).toMatchObject([
+        {
+          seq: 1,
+          actor: 'p0',
+          server: true,
+          action: { type: 'forfeit', cause: 'gracia' },
+        },
+      ]);
     }));
 
   it('con dos ausentes solo el actor consume gracia; una pestaña extra y el regreso ajeno no cambian el plazo', () =>
@@ -481,7 +823,7 @@ it('C12 · vence una reserva de revancha y cancela la mesa nueva sin repartir', 
   const peers: teams.Peer[] = [];
   try {
     const { code, next } = await teams.playingTable(stack, 4, peers);
-    await teams.ack(next[0].socket, 'mesa:salir');
+    await teams.leavePeer(next[0], 'playing');
     await teams.waitFor(next[1], (snap) => snap.result !== null);
     await teams.joinPeer(next[0], code);
     await Promise.all(

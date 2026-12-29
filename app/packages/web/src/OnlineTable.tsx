@@ -129,7 +129,7 @@ function DuelTable({ initialCode, onExit }: TableProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const rematchButton = useRef<HTMLButtonElement>(null);
 
-  const online = useOnlineMatch((newCode) => {
+  const online = useOnlineMatch(1, (newCode) => {
     push('¡Revancha aceptada! Entrando a la mesa nueva.');
     setSelected(null);
     setDismissedEnvidoSeq(-1);

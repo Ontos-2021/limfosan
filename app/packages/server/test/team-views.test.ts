@@ -163,4 +163,36 @@ describe('persistencia y proyección puras de equipos', () => {
       /versión/,
     );
   });
+
+  it.each([4, 6] as const)(
+    'rechaza un turno fuera del orden de la baza en %i incluso si el reloj coincide',
+    (capacity) => {
+      const deck = buildDeck();
+      const opening = createTeamMatch(capacity, deck, 'p3');
+      const afterPlay = applyTeamAction(
+        opening,
+        'p3',
+        { type: 'play', card: cardId(opening.hand.hands[3][0]) },
+        () => deck,
+      );
+      const withBid = applyTeamAction(
+        afterPlay,
+        afterPlay.hand.toPlay,
+        { type: 'truco' },
+        () => deck,
+      );
+      for (const [version, game] of [opening, afterPlay, withBid].entries()) {
+        expect(
+          loadTeamGame(stored(game, version), capacity, 'playing').state,
+        ).toEqual(game);
+        const wrong = {
+          ...game,
+          hand: { ...game.hand, toPlay: 'p2' as const },
+        };
+        expect(() =>
+          loadTeamGame(stored(wrong, version), capacity, 'playing'),
+        ).toThrow(/versión/);
+      }
+    },
+  );
 });

@@ -9,6 +9,7 @@ import type {
   TeamAction,
   TeamCapacity,
   TeamCommandInput,
+  TeamExitInput,
   TeamSnapshot,
 } from '@limfosan/shared';
 import { tableSeats, tables } from '../src/db/index.js';
@@ -139,11 +140,13 @@ export async function joinPeer(
   code: string,
   side?: Team,
 ): Promise<TeamSnapshot> {
-  const reply = await ack<JoinResult>(peer.socket, 'mesa:unirse', {
-    code,
-    v: 2,
-    side,
-  });
+  const reply = await ack<JoinResult>(
+    peer.socket,
+    'mesa:unirse',
+    side
+      ? { code, v: 2, intent: 'enter', side }
+      : { code, v: 2, intent: 'resume' },
+  );
   expect(reply.ok, reply.error).toBe(true);
   const snap = reply.snapshot;
   if (snap?.v !== 2) throw new Error('No llegó la confirmación v2.');
@@ -152,6 +155,20 @@ export async function joinPeer(
   if (!latest || latest.table.code !== code || latest.revision <= snap.revision)
     peer.snapshots.push(snap);
   return snap;
+}
+
+export async function leavePeer(
+  peer: Peer,
+  phase: TeamSnapshot['table']['status'],
+): Promise<void> {
+  const code = peer.latest().table.code;
+  const input: TeamExitInput =
+    phase === 'playing'
+      ? { code, phase, intent: 'forfeit', confirmed: true }
+      : { code, phase, intent: 'leave' };
+  expect(await ack<ActionAck>(peer.socket, 'mesa:salir-equipo', input)).toEqual(
+    { ok: true },
+  );
 }
 
 export async function waitFor(
@@ -239,7 +256,11 @@ export async function playingTable(
   }
   const code = await teamTable(stack, next[0].identity, capacity);
   for (let i = 0; i < capacity; i++)
-    await joinPeer(next[i], code, i % 2 === 0 ? 'A' : 'B');
+    await joinPeer(
+      next[i],
+      code,
+      i === 0 ? undefined : i % 2 === 0 ? 'A' : 'B',
+    );
   await Promise.all(
     next.map((peer) =>
       waitFor(peer, (snap) => snap.table.status === 'playing'),

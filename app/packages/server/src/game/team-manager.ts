@@ -18,19 +18,21 @@ import {
   type TeamCapacity,
   type TeamMatch,
 } from '@limfosan/juego-truco';
-import type {
-  ActionAck,
-  JoinResult,
-  TeamCommandInput,
-  TeamSnapshot,
-  TeamTableMeta,
+import {
+  TeamExitSchema,
+  type ActionAck,
+  type JoinResult,
+  type JoinTeamInput,
+  type TeamCommandInput,
+  type TeamSnapshot,
+  type TeamTableMeta,
 } from '@limfosan/shared';
-import { and, eq, gt, inArray, isNull } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
+import { tableSessions } from '../auth/sessions.js';
 import type { AppConfig } from '../config.js';
 import {
   gameEvents,
   games,
-  sessions,
   tableSeats,
   tables,
   users,
@@ -43,6 +45,7 @@ import { bumpMetric } from '../metrics.js';
 import type { MesaSocket } from './rooms.js';
 import {
   insertTable,
+  invalidSession,
   ManagerError,
   missingTable,
   noSeat,
@@ -69,6 +72,7 @@ interface LiveTable {
   chain: Promise<void>;
   peers: Map<string, MesaSocket>;
   online: Set<SeatId>;
+  publishedRevision: number | null;
   timer: NodeJS.Timeout | null;
   pending: number;
 }
@@ -108,8 +112,8 @@ const closed = () =>
   new ManagerError('mesa_cerrada', 'Esta mesa está cerrada.');
 const paused = () =>
   new ManagerError('mesas_pausadas', 'Las mesas nuevas están pausadas.');
-const invalidSession = () =>
-  new ManagerError('sesion_vencida', 'Tu sesión venció. Recargá la página.');
+const staleExit = () =>
+  new ManagerError('fase_vieja', 'La mesa cambió. Volvé a elegir qué hacer.');
 
 function seatFor(draft: Draft, userId: string): Seat | undefined {
   return draft.seats.find((seat) => seat.userId === userId);
@@ -161,6 +165,7 @@ export class TeamManager {
         chain: Promise.resolve(),
         peers: new Map(),
         online: new Set(),
+        publishedRevision: null,
         timer: null,
         pending: 0,
       };
@@ -201,7 +206,8 @@ export class TeamManager {
     return this.operate(id, null, async () => (draft) => {
       const { table } = draft;
       const waiting = table.status === 'waiting';
-      const seated = Boolean(seatFor(draft, userId));
+      const seated =
+        table.status !== 'cancelled' && Boolean(seatFor(draft, userId));
       const capacity = table.capacity;
       const cupos =
         waiting && !table.rematchLocked
@@ -229,14 +235,21 @@ export class TeamManager {
   join(
     id: string,
     socket: MesaSocket,
-    side: Team | undefined,
+    input: JoinTeamInput,
     ack: (reply: JoinResult) => void,
   ): Promise<void> {
     return this.operate(
       id,
       socket,
       async (draft) => {
-        if (!seatFor(draft, socket.data.userId)) {
+        const member = seatFor(draft, socket.data.userId);
+        if (input.intent === 'resume') {
+          if (!member || draft.table.status === 'cancelled')
+            throw new ManagerError(
+              'sin_reserva',
+              'Tu lugar ya no está reservado. Revisá los cupos.',
+            );
+        } else if (!member) {
           if (draft.table.status === 'playing') throw full();
           if (draft.table.status !== 'waiting') throw closed();
           if (draft.table.rematchLocked)
@@ -246,9 +259,7 @@ export class TeamManager {
             );
           if (draft.seats.length === draft.table.capacity) throw full();
           if (!(await getFlag(draft.tx, 'new_tables'))) throw paused();
-          if (!side)
-            throw new ManagerError('elegir_equipo', 'Elegí un equipo.');
-          const seat = openSeat(draft, side);
+          const seat = openSeat(draft, input.side);
           if (!seat)
             throw new ManagerError(
               'equipo_lleno',
@@ -375,37 +386,58 @@ export class TeamManager {
   disconnect(id: string, socket: MesaSocket): Promise<void> {
     const room = this.live.get(id);
     if (this.stopped || !room) return Promise.resolve();
+    const timer = room.timer;
     return this.operate(id, null, async (draft) => {
       draft.peers.delete(socket.id);
       return () => undefined;
     }).catch((err: unknown) => {
       if (!(err instanceof ManagerError))
-        console.error('Error al procesar la desconexión de equipos', err);
+        console.error('Error al procesar la desconexión de equipos');
       if (socket.data.binding?.id === id) socket.data.binding = undefined;
-      this.schedule(id, room, Date.now() + 250, true);
+      if (
+        this.live.get(id) === room &&
+        room.timer === timer &&
+        !(err instanceof ManagerError)
+      )
+        this.schedule(id, room, Date.now() + 250, true);
     });
   }
 
-  leave(id: string, socket: MesaSocket): Promise<void> {
-    return this.operate(id, socket, async (draft) => {
-      const member = this.requireMember(draft, socket);
-      if (draft.table.status === 'playing') {
-        this.forfeit(draft, member.seat, 'salida');
-      } else if (draft.table.status === 'waiting') {
-        if (draft.table.rematchLocked) this.cancel(draft);
-        else await this.freeSeat(draft, member);
-      } else if (
-        draft.table.status === 'finished' &&
-        !draft.table.newTableId &&
-        draft.votes.delete(member.seat)
-      ) {
-        draft.changed = true;
-      }
-      for (const [socketId, peer] of draft.peers) {
-        if (peer.data.userId === member.userId) draft.peers.delete(socketId);
-      }
-      return () => undefined;
-    });
+  leave(id: string, socket: MesaSocket, payload: unknown): Promise<void> {
+    return this.operate(
+      id,
+      socket,
+      async (draft) => {
+        const parsed = TeamExitSchema.safeParse(payload);
+        if (!parsed.success)
+          throw new ManagerError(
+            'salida_invalida',
+            'Revisá qué querés hacer en esta mesa.',
+          );
+        const input = parsed.data;
+        const member = this.requireMember(draft, socket, input.code);
+        if (draft.table.status !== input.phase) throw staleExit();
+        if (input.intent === 'forfeit') {
+          this.expireDecision(draft);
+          if (draft.state?.result) throw staleExit();
+          this.forfeit(draft, member.seat, 'salida');
+        } else if (draft.table.status === 'waiting') {
+          if (draft.table.rematchLocked) this.cancel(draft);
+          else await this.freeSeat(draft, member);
+        } else if (
+          draft.table.status === 'finished' &&
+          !draft.table.newTableId &&
+          draft.votes.delete(member.seat)
+        ) {
+          draft.changed = true;
+        }
+        for (const [socketId, peer] of draft.peers) {
+          if (peer.data.userId === member.userId) draft.peers.delete(socketId);
+        }
+        return () => undefined;
+      },
+      { validateExitFirst: true },
+    );
   }
 
   voteRematch(id: string, socket: MesaSocket): Promise<void> {
@@ -502,25 +534,7 @@ export class TeamManager {
           .map((socket) => socket.data.sessionId),
       ),
     ];
-    const valid = ids.length
-      ? await tx
-          .select({
-            id: sessions.id,
-            userId: users.id,
-            name: users.displayName,
-            expiresAt: sessions.expiresAt,
-          })
-          .from(sessions)
-          .innerJoin(users, eq(sessions.userId, users.id))
-          .where(
-            and(
-              inArray(sessions.id, ids),
-              gt(sessions.expiresAt, new Date()),
-              isNull(users.bannedAt),
-            ),
-          )
-          .for('share', { of: [sessions, users] })
-      : [];
+    const valid = ids.length ? await tableSessions(tx, ids).for('share') : [];
     const draft: Draft = {
       tx,
       table: { ...row, status, capacity },
@@ -559,7 +573,7 @@ export class TeamManager {
     id: string,
     socket: MesaSocket | null,
     work: (draft: Draft) => Promise<(committed: Draft) => T>,
-    options: { rematch?: boolean } = {},
+    options: { rematch?: boolean; validateExitFirst?: boolean } = {},
   ): Promise<T> {
     const room = this.room(id);
     room.pending += 1;
@@ -569,7 +583,7 @@ export class TeamManager {
           const draft = await this.readDraft(tx, id, room, socket);
           if (draft.table.status === 'waiting')
             await this.reconcileWaiting(draft, onlineSeats(draft));
-          this.expireDecision(draft);
+          if (!options.validateExitFirst) this.expireDecision(draft);
           let complete: ((committed: Draft) => T) | undefined;
           let failure: ManagerError | undefined;
           try {
@@ -957,7 +971,7 @@ export class TeamManager {
     }
     room.peers = draft.peers;
     room.online = onlineSeats(draft);
-    if (draft.changed) {
+    if (draft.table.revision !== room.publishedRevision) {
       for (const socket of room.peers.values()) {
         if (!livePeer(draft, socket)) continue;
         socket.emit('mesa:estado', this.snapshotFor(draft, socket));
@@ -967,6 +981,7 @@ export class TeamManager {
             fromCode: draft.table.code,
           });
       }
+      room.publishedRevision = draft.table.revision;
     }
     const deadlines = [...room.peers.values()].map((peer) =>
       draft.validSessions.get(peer.data.sessionId)!.expiresAt.getTime(),
@@ -999,14 +1014,18 @@ export class TeamManager {
         if (room.timer !== timer) return;
         void this.operate(id, null, async () => () => undefined).catch(
           (err: unknown) => {
+            if (
+              this.stopped ||
+              room.timer !== timer ||
+              this.live.get(id) !== room
+            )
+              return;
             if (err instanceof ManagerError) {
-              if (room.timer === timer) room.timer = null;
+              room.timer = null;
               if (!room.peers.size && !room.pending) this.live.delete(id);
               return;
             }
-            console.error('Error en el reloj de equipos', err);
-            if (this.stopped) return;
-            if (!this.live.has(id)) this.live.set(id, room);
+            console.error('Error en el reloj de equipos');
             this.schedule(id, room, Date.now() + (retry ? 1000 : 250), true);
           },
         );

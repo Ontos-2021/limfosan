@@ -306,7 +306,12 @@ describe('invitaciones, flags, baneos y métricas', () => {
       await flag('new_tables', false);
       await teams.joinPeer(socket, code);
       expect(
-        await teams.ack(other.socket, 'mesa:unirse', { v: 2, code, side: 'B' }),
+        await teams.ack(other.socket, 'mesa:unirse', {
+          v: 2,
+          code,
+          intent: 'enter',
+          side: 'B',
+        }),
       ).toMatchObject({ ok: false });
       await flag('new_tables', true);
       expect((await teams.joinPeer(other, code, 'B')).me.seat).toBe('p1');
@@ -340,7 +345,11 @@ describe('invitaciones, flags, baneos y métricas', () => {
         .expect(200);
       const snapshotCount = p1.snapshots.length;
       expect(
-        await teams.ack(p1.socket, 'mesa:unirse', { v: 2, code: liveCode }),
+        await teams.ack(p1.socket, 'mesa:unirse', {
+          v: 2,
+          code: liveCode,
+          intent: 'resume',
+        }),
       ).toMatchObject({ ok: false });
       expect(p1.snapshots).toHaveLength(snapshotCount);
       await teams.getMeta(stack, liveCode, p1.identity).expect(401);

@@ -77,7 +77,7 @@ export function tablesRoutes(ctx: TablesContext): Router {
         res.json(await manager.teams.meta(row.id, user.id));
         return;
       }
-      const match = await manager.getOrLoad(row.id);
+      const match = await manager.duelForMeta(row.id);
       const mine = [...match.seats.values()].find((s) => s.userId === user.id);
       res.json({
         code: match.code,

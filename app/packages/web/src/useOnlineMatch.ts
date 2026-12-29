@@ -4,11 +4,13 @@ import type {
   ActionAck,
   Greeting,
   JoinResult,
+  JoinTableInput,
   OnlineSnapshot,
   ServerToClientEvents,
   Team,
   TeamAction,
   TeamCommandInput,
+  TeamExitInput,
 } from '@limfosan/shared';
 import { createSocket, emitAck } from './socket';
 import { useToasts } from './toasts';
@@ -18,7 +20,7 @@ export type OnlineConnection =
 
 interface Entry {
   code: string;
-  side?: Team;
+  initialSide?: Team;
 }
 interface Pending {
   payload: { commandId: string; action: Action } | TeamCommandInput;
@@ -43,12 +45,23 @@ function commandId(): string {
   ].join('-');
 }
 
-export function useOnlineMatch(onRematchCode: (code: string) => void) {
+function joinRequest(code: string, v: 1 | 2, side?: Team): JoinTableInput {
+  if (v === 1) return { code };
+  return side
+    ? { code, v, intent: 'enter', side }
+    : { code, v, intent: 'resume' };
+}
+
+export function useOnlineMatch(
+  v: 1 | 2,
+  onRematchCode: (code: string) => void,
+) {
   const [socket] = useState(createSocket);
   const [code, setCode] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<OnlineSnapshot | null>(null);
   const [connection, setConnection] = useState<OnlineConnection>('idle');
   const [error, setError] = useState<string | null>(null);
+  const [needsSeat, setNeedsSeat] = useState(false);
   const [greeting, setGreeting] = useState<{
     from: string;
     text: string;
@@ -56,6 +69,7 @@ export function useOnlineMatch(onRematchCode: (code: string) => void) {
   } | null>(null);
   const [sending, setSending] = useState(false);
   const entry = useRef<Entry | null>(null);
+  const joinAttempt = useRef(0);
   const latest = useRef<OnlineSnapshot | null>(null);
   const pending = useRef<Pending | null>(null);
   const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
@@ -114,10 +128,11 @@ export function useOnlineMatch(onRematchCode: (code: string) => void) {
             retryTimer.current = setTimeout(() => {
               const current = entry.current;
               if (current && pending.current === command) {
-                void emitAck<JoinResult>(socket, 'mesa:unirse', {
-                  ...current,
-                  v: 2,
-                })
+                void emitAck<JoinResult>(
+                  socket,
+                  'mesa:unirse',
+                  joinRequest(current.code, v),
+                )
                   .then((res) => {
                     if (res.snapshot && entry.current === current)
                       accept(res.snapshot);
@@ -134,14 +149,18 @@ export function useOnlineMatch(onRematchCode: (code: string) => void) {
           }
         });
     },
-    [accept, clearPending, push, socket],
+    [accept, clearPending, push, socket, v],
   );
 
   const doJoin = useCallback(
     (current: Entry) => {
-      void emitAck<JoinResult>(socket, 'mesa:unirse', { ...current, v: 2 })
+      const attempt = ++joinAttempt.current;
+      const request = joinRequest(current.code, v, current.initialSide);
+      current.initialSide = undefined;
+      void emitAck<JoinResult>(socket, 'mesa:unirse', request)
         .then((ack) => {
-          if (entry.current !== current) return;
+          if (entry.current !== current || joinAttempt.current !== attempt)
+            return;
           if (
             ack.ok &&
             ack.snapshot &&
@@ -150,24 +169,39 @@ export function useOnlineMatch(onRematchCode: (code: string) => void) {
             accept(ack.snapshot);
             setConnection('connected');
             setError(null);
+            setNeedsSeat(false);
             if (pending.current) submit(pending.current);
           } else {
+            if (ack.code === 'sin_reserva') {
+              latest.current = null;
+              setSnapshot(null);
+              clearPending();
+              setNeedsSeat(true);
+            }
             setError(ack.error ?? 'No se pudo unir a la mesa.');
             setConnection('error');
           }
         })
         .catch(() => {
-          if (entry.current !== current || !socket.connected) return;
+          if (
+            entry.current !== current ||
+            joinAttempt.current !== attempt ||
+            !socket.connected
+          )
+            return;
           setError('Sin respuesta del servidor. Reintentá.');
           setConnection('error');
         });
     },
-    [accept, socket, submit],
+    [accept, clearPending, socket, submit, v],
   );
 
   const join = useCallback(
     (nextCode: string, side?: Team) => {
-      const current: Entry = { code: nextCode.trim().toUpperCase(), side };
+      const current: Entry = {
+        code: nextCode.trim().toUpperCase(),
+        initialSide: side,
+      };
       if (entry.current?.code !== current.code) {
         clearPending();
         latest.current = null;
@@ -177,6 +211,7 @@ export function useOnlineMatch(onRematchCode: (code: string) => void) {
       entry.current = current;
       setCode(current.code);
       setError(null);
+      setNeedsSeat(false);
       setConnection('joining');
       if (socket.connected) doJoin(current);
       else socket.connect();
@@ -184,31 +219,45 @@ export function useOnlineMatch(onRematchCode: (code: string) => void) {
     [clearPending, doJoin, socket],
   );
 
-  const leave = useCallback(async (): Promise<boolean> => {
-    if (socket.connected && latest.current) {
-      try {
-        const reply = await emitAck<ActionAck>(socket, 'mesa:salir');
-        if (!reply.ok)
-          throw new Error(reply.error ?? 'No se pudo salir. Reintentá.');
-      } catch (err) {
-        push(
-          err instanceof Error ? err.message : 'No se pudo salir. Reintentá.',
-          'error',
-        );
+  const leave = useCallback(
+    async (teamExit?: TeamExitInput): Promise<boolean> => {
+      const current = entry.current;
+      if (
+        teamExit &&
+        (teamExit.code !== current?.code ||
+          (teamExit.intent === 'forfeit' && !socket.connected))
+      )
         return false;
+      if (socket.connected && latest.current) {
+        try {
+          const reply = teamExit
+            ? await emitAck<ActionAck>(socket, 'mesa:salir-equipo', teamExit)
+            : await emitAck<ActionAck>(socket, 'mesa:salir');
+          if (!reply.ok)
+            throw new Error(reply.error ?? 'No se pudo salir. Reintentá.');
+        } catch (err) {
+          push(
+            err instanceof Error ? err.message : 'No se pudo salir. Reintentá.',
+            'error',
+          );
+          return false;
+        }
       }
-    }
-    entry.current = null;
-    latest.current = null;
-    clearPending();
-    socket.disconnect();
-    setCode(null);
-    setSnapshot(null);
-    setGreeting(null);
-    setConnection('idle');
-    setError(null);
-    return true;
-  }, [clearPending, push, socket]);
+      if (entry.current !== current) return false;
+      entry.current = null;
+      latest.current = null;
+      clearPending();
+      socket.disconnect();
+      setCode(null);
+      setSnapshot(null);
+      setGreeting(null);
+      setConnection('idle');
+      setError(null);
+      setNeedsSeat(false);
+      return true;
+    },
+    [clearPending, push, socket],
+  );
 
   useEffect(() => {
     const onError = (err: { message: string }) => push(err.message, 'error');
@@ -229,6 +278,7 @@ export function useOnlineMatch(onRematchCode: (code: string) => void) {
     };
     const onDisconnect = (reason: string) => {
       if (!entry.current) return;
+      joinAttempt.current += 1;
       if (reason === 'io server disconnect') {
         setError('Tu sesión venció. Recargá la página para seguir.');
         setConnection('error');
@@ -339,6 +389,7 @@ export function useOnlineMatch(onRematchCode: (code: string) => void) {
     snapshot,
     connection,
     error,
+    needsSeat,
     greeting,
     sending,
     join,

@@ -119,6 +119,10 @@ export function loadTeamGame(
   if (
     !validTricks(hand.tricks) ||
     !ordered(hand.plays, hand.leader) ||
+    (!result &&
+      (hand.leader !== (hand.tricks.at(-1)?.nextLeader ?? hand.mano) ||
+        hand.toPlay !==
+          tableOrder(capacity, hand.leader)[hand.plays.length])) ||
     (previousHand &&
       (!validTricks(previousHand.tricks) ||
         !ordered(previousHand.plays, previousHand.leader)))

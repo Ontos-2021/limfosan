@@ -13,6 +13,7 @@ import type {
   Team,
   TeamAction,
   TeamEvent,
+  TeamExitInput,
   TeamSnapshot,
   TeamTableMeta,
 } from '@limfosan/shared';
@@ -289,8 +290,10 @@ export default function TeamTable({
   onExit: () => void;
 }) {
   const { push } = useToasts();
-  const [meta, setMeta] = useState(info);
-  const [side, setSide] = useState<Team>(info.cupos?.A === 0 ? 'B' : 'A');
+  const [meta, setMeta] = useState<TeamTableMeta | null>(info);
+  const [side, setSide] = useState<Team | null>(
+    info.cupos?.A === 0 ? 'B' : 'A',
+  );
   const [selection, setSelection] = useState<{
     id: string;
     seq: number;
@@ -303,7 +306,7 @@ export default function TeamTable({
   const responseFocus = useRef<HTMLHeadingElement>(null);
   const resultFocus = useRef<HTMLHeadingElement>(null);
 
-  const online = useOnlineMatch((code) => goRematch(code));
+  const online = useOnlineMatch(2, (code) => goRematch(code));
   const snap = online.snapshot?.v === 2 ? online.snapshot : null;
   const code = online.code ?? info.code;
   const hand = snap?.hand;
@@ -331,8 +334,13 @@ export default function TeamTable({
   }, [info.code, info.seated, online.join]);
 
   useEffect(() => {
-    if (online.connection !== 'error' || snap || code !== info.code) return;
+    if (online.connection !== 'error' || snap) return;
     let active = true;
+    if (online.needsSeat) {
+      setMeta(null);
+      setSide(null);
+      setPanel(null);
+    }
     void api
       .get<TeamTableMeta>(`/api/mesas/${code}`)
       .then((updated) => {
@@ -342,7 +350,7 @@ export default function TeamTable({
     return () => {
       active = false;
     };
-  }, [code, info.code, online.connection, snap]);
+  }, [code, online.connection, online.needsSeat, snap]);
 
   useEffect(() => {
     if (!playing) return;
@@ -368,10 +376,11 @@ export default function TeamTable({
     setSelection(null);
   }
 
-  async function leave() {
+  async function leave(input: TeamExitInput) {
+    setPanel(null);
     setBusy(true);
     try {
-      if (await online.leave()) onExit();
+      if (await online.leave(input)) onExit();
     } finally {
       setBusy(false);
     }
@@ -429,7 +438,12 @@ export default function TeamTable({
           <button
             className="text-button"
             disabled={busy || (playing && !connected)}
-            onClick={() => (playing ? setPanel('abandonar') : void leave())}
+            onClick={() => {
+              const { status: phase } = snap.table;
+              if (phase === 'playing') setPanel('abandonar');
+              else
+                void leave({ code: snap.table.code, phase, intent: 'leave' });
+            }}
           >
             {playing ? 'Abandonar partida' : 'Salir'}
           </button>
@@ -454,7 +468,7 @@ export default function TeamTable({
       )}
       {!snap ? (
         <section className="lobby-card team-entry">
-          {meta.seated || code !== info.code ? (
+          {!meta || meta.code !== code || meta.seated ? (
             <>
               <h2>
                 {online.connection === 'error'
@@ -484,8 +498,10 @@ export default function TeamTable({
               />
               <button
                 className="button button-primary"
-                disabled={choiceBusy || meta.cupos[side] === 0}
-                onClick={() => online.join(code, side)}
+                disabled={choiceBusy || !side || meta.cupos[side] === 0}
+                onClick={() => {
+                  if (side) online.join(code, side);
+                }}
               >
                 {choiceBusy ? 'Uniéndote…' : 'Confirmar equipo'}
               </button>
@@ -839,8 +855,15 @@ export default function TeamTable({
           {panel === 'abandonar' && (
             <button
               className="button button-primary"
-              disabled={!connected || busy}
-              onClick={() => void leave()}
+              disabled={!connected || busy || !playing}
+              onClick={() =>
+                void leave({
+                  code,
+                  phase: 'playing',
+                  intent: 'forfeit',
+                  confirmed: true,
+                })
+              }
             >
               Confirmar abandono
             </button>

@@ -14,6 +14,7 @@ import {
   type BrowserContext,
   type Page,
   type TestInfo,
+  type WebSocketRoute,
 } from '@playwright/test';
 
 test.setTimeout(90000);
@@ -278,7 +279,7 @@ function observeTeamStates(player: BrowserPlayer) {
 
 async function teamBrowsers(
   browser: Browser,
-  capacity: 4 | 6,
+  count: number,
   info: TestInfo,
 ): Promise<BrowserPlayer[]> {
   const mobile = info.project.name.startsWith('mobile-');
@@ -287,7 +288,7 @@ async function teamBrowsers(
     : { width: 1440, height: 900 };
   const { deviceScaleFactor, isMobile, hasTouch, userAgent } = info.project.use;
   return Promise.all(
-    Array.from({ length: capacity }, async () => {
+    Array.from({ length: count }, async () => {
       const context = await browser.newContext({
         baseURL: info.project.use.baseURL,
         viewport: size,
@@ -520,6 +521,98 @@ async function clickTeamAction(
 
 test.describe('C02/C06/C08/C09/C12/C13 · equipos en navegadores aislados', () => {
   test.beforeAll(enableE2eTeams);
+
+  test('reconectar después de que otra pestaña liberó la plaza exige confirmar un equipo nuevo', async ({
+    browser,
+  }, info) => {
+    const [hostPlayer, guestPlayer] = await teamBrowsers(browser, 2, info);
+    const { page: host, context: hostContext } = hostPlayer;
+    const { page: guest, context: guestContext } = guestPlayer;
+    try {
+      await nameForTeam(host, 'Titular de la mesa');
+      await host
+        .getByRole('button', { name: /Jugar online/ })
+        .click(teamActionOptions);
+      await host.getByRole('combobox', { name: 'Modalidad' }).selectOption('4');
+      await host
+        .getByRole('button', { name: 'Crear mesa', exact: true })
+        .click(teamActionOptions);
+      await expect(
+        host.getByRole('heading', { name: 'Presentes 1/4' }),
+      ).toBeVisible();
+      const code = new URL(host.url()).searchParams.get('mesa')!;
+
+      let transport: WebSocketRoute | undefined;
+      let upgraded = false;
+      await guest.routeWebSocket(
+        /\/socket\.io\/.*transport=websocket/,
+        (pageSocket) => {
+          transport = pageSocket.connectToServer();
+          const server = transport;
+          pageSocket.onMessage((message) => {
+            if (message === '5') upgraded = true;
+            server.send(message);
+          });
+        },
+      );
+      await guest.goto(`/?mesa=${code}`);
+      await guest
+        .getByRole('radio', { name: /Equipo A/ })
+        .check(teamActionOptions);
+      await guest
+        .getByRole('button', { name: 'Confirmar equipo' })
+        .click(teamActionOptions);
+      await expect(
+        host.getByRole('heading', { name: 'Presentes 2/4' }),
+      ).toBeVisible();
+      await expect.poll(() => upgraded).toBe(true);
+      await guest
+        .getByRole('button', { name: 'Cambiar al equipo B' })
+        .click(teamActionOptions);
+      await expect(
+        guest.getByRole('button', { name: 'Cambiar al equipo A' }),
+      ).toBeEnabled();
+
+      const tab = await guestContext.newPage();
+      await tab.goto(`/?mesa=${code}`);
+      await expect(
+        tab.getByRole('heading', { name: 'Presentes 2/4' }),
+      ).toBeVisible();
+      await tab
+        .getByRole('button', { name: 'Salir', exact: true })
+        .click(teamActionOptions);
+      await expect(
+        host.getByRole('heading', { name: 'Presentes 1/4' }),
+      ).toBeVisible();
+      await transport!.close();
+      await expect(
+        guest.getByRole('heading', { name: 'Tomá asiento' }),
+      ).toBeVisible();
+      await expect(
+        guest.getByRole('radio', { name: 'Equipo A · 1 lugar' }),
+      ).toBeEnabled();
+      await expect(
+        guest.getByRole('radio', { name: 'Equipo B · 2 lugares' }),
+      ).toBeEnabled();
+      await expect(
+        host.getByRole('heading', { name: 'Presentes 1/4' }),
+      ).toBeVisible();
+      await expect(
+        guest.getByRole('button', { name: 'Confirmar equipo' }),
+      ).toBeDisabled();
+      await guest
+        .getByRole('radio', { name: /Equipo B/ })
+        .check(teamActionOptions);
+      await guest
+        .getByRole('button', { name: 'Confirmar equipo' })
+        .click(teamActionOptions);
+      await expect(
+        host.getByRole('heading', { name: 'Presentes 2/4' }),
+      ).toBeVisible();
+    } finally {
+      await Promise.all([hostContext.close(), guestContext.close()]);
+    }
+  });
 
   for (const capacity of [4, 6] as const) {
     test(`juegan ${capacity} sesiones desde el lobby hasta ganar por puntos y pedir revancha`, async ({

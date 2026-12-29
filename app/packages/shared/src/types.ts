@@ -2,6 +2,7 @@ import type {
   ChangeTeamInput,
   JoinTableInput,
   TeamCommandInput,
+  TeamExitInput,
 } from './contracts.js';
 import type { TeamSnapshot, TeamTableMeta } from './teams.js';
 import type {
@@ -104,6 +105,7 @@ export type OnlineTableMeta =
 export interface JoinResult {
   ok: boolean;
   error?: string;
+  code?: 'sin_reserva';
   snapshot?: OnlineSnapshot;
 }
 
@@ -133,6 +135,10 @@ export interface ClientToServerEvents {
   ) => void;
   'mesa:saludo': (payload: { text: string }) => void;
   'mesa:salir': (ack: (res: { ok: boolean }) => void) => void;
+  'mesa:salir-equipo': (
+    payload: TeamExitInput,
+    ack: (res: ActionAck) => void,
+  ) => void;
 }
 
 export interface ServerToClientEvents {

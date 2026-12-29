@@ -110,6 +110,28 @@ describe('contratos de partida', () => {
 });
 
 describe('mesas por equipos', () => {
+  it('exige confirmar un equipo para el alta y prohíbe enviarlo al recuperar una reserva', () => {
+    const request = { code: 'abc123', v: 2 };
+    expect(JoinTableSchema.safeParse({ ...request, side: 'A' }).success).toBe(
+      false,
+    );
+    expect(
+      JoinTableSchema.safeParse({ ...request, intent: 'resume', side: 'A' })
+        .success,
+    ).toBe(false);
+    expect(
+      JoinTableSchema.safeParse({ ...request, intent: 'enter' }).success,
+    ).toBe(false);
+    expect(JoinTableSchema.parse({ ...request, intent: 'resume' })).toEqual({
+      code: 'ABC123',
+      v: 2,
+      intent: 'resume',
+    });
+    expect(
+      JoinTableSchema.parse({ ...request, intent: 'enter', side: 'B' }),
+    ).toEqual({ code: 'ABC123', v: 2, intent: 'enter', side: 'B' });
+  });
+
   it.each([0, -2, 1, 3, 5, 7, 8, 4.5, '4', null])('rechaza %j', (capacity) => {
     expect(CreateTableSchema.safeParse({ capacity, side: 'A' }).success).toBe(
       false,

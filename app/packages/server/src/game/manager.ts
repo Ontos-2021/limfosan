@@ -1,4 +1,5 @@
 import { randomInt, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   applyAction,
   cardWeight,
@@ -10,13 +11,13 @@ import {
   type MatchState,
   type PlayerId,
 } from '@limfosan/juego-truco';
-import { and, eq, gt, inArray, isNull } from 'drizzle-orm';
-import type { Server as SocketServer } from 'socket.io';
+import type { Greeting, MatchSnapshot } from '@limfosan/shared';
+import { and, eq } from 'drizzle-orm';
+import { tableSessions } from '../auth/sessions.js';
 import type { AppConfig } from '../config.js';
 import {
   gameEvents,
   games,
-  sessions,
   tableSeats,
   tables,
   users,
@@ -26,14 +27,19 @@ import { bumpMetric } from '../metrics.js';
 import { buildSnapshot } from './views.js';
 
 import { getFlag } from '../flags.js';
+import type { MesaIo, MesaSocket } from './rooms.js';
 import {
   insertTable,
+  invalidSession,
   ManagerError,
   missingTable,
+  noSeat,
   outdatedTable,
   withTableLock,
 } from './runtime.js';
 import { TeamManager } from './team-manager.js';
+
+type Tx = Parameters<Parameters<DbHandle['db']['transaction']>[0]>[0];
 
 export interface SeatRuntime {
   seat: PlayerId;
@@ -50,6 +56,30 @@ export interface MatchResult {
   bySeat: PlayerId | null;
 }
 
+interface DuelClock {
+  seat: PlayerId;
+  kind: 'play' | 'respond' | 'grace';
+  deadlineAt: number;
+}
+
+interface DuelTimer {
+  handle: NodeJS.Timeout;
+  at: number;
+  retry: boolean;
+}
+
+interface DuelPeer {
+  socket: MesaSocket;
+  member: SeatRuntime;
+  expiresAt: number;
+  name: string;
+}
+
+interface DuelPresence {
+  peers: Map<string, DuelPeer>;
+  changed: boolean;
+}
+
 export interface ActiveMatch {
   tableId: string;
   code: string;
@@ -61,11 +91,9 @@ export interface ActiveMatch {
   seats: Map<PlayerId, SeatRuntime>;
   rematchVotes: Set<PlayerId>;
   rematchNewCode: string | null;
-  turnTimer: NodeJS.Timeout | null;
-  turnDeadlineAt: number | null;
-  turnKind: 'play' | 'respond' | null;
-  graceTimer: NodeJS.Timeout | null;
-  graceSeat: PlayerId | null;
+  clock: DuelClock | null;
+  timer: DuelTimer | null;
+  checkStoredGame: boolean;
   /** Cadena de promesas: serializa comandos por mesa (mutex). */
   chain: Promise<void>;
 }
@@ -90,7 +118,7 @@ export interface CommandOutcome {
 export class MatchManager {
   private readonly matches = new Map<string, ActiveMatch>();
   private readonly loading = new Map<string, Promise<ActiveMatch>>();
-  private io: SocketServer | null = null;
+  private io: MesaIo | null = null;
   private stopped = false;
   readonly teams: TeamManager;
 
@@ -101,7 +129,7 @@ export class MatchManager {
     this.teams = new TeamManager(config, db);
   }
 
-  attachIo(io: SocketServer): void {
+  attachIo(io: MesaIo): void {
     this.io = io;
   }
 
@@ -158,6 +186,7 @@ export class MatchManager {
       if (match.seats.size >= 2) {
         throw new ManagerError('mesa_llena', 'La mesa ya tiene dos jugadores.');
       }
+      if (match.status !== 'waiting') throw outdatedTable();
       if (!(await getFlag(this.db, 'new_tables'))) {
         throw new ManagerError(
           'mesas_pausadas',
@@ -237,49 +266,13 @@ export class MatchManager {
       state.hand.initialHands = { p0: [], p1: [] };
       version = 0;
     } else {
+      if (!seats.has('p0') || !seats.has('p1')) throw outdatedTable();
       const [game] = await this.db
         .select()
         .from(games)
         .where(eq(games.tableId, tableId))
         .limit(1);
-      if (
-        !game ||
-        game.rulesVersion !== 'v1' ||
-        (game.state as Partial<MatchState> | null)?.rulesVersion !== 'v1'
-      )
-        throw outdatedTable();
-      state = game.state as MatchState;
-      if (
-        !state.hand ||
-        !Array.isArray(state.hand.hands?.p0) ||
-        !Array.isArray(state.hand.hands?.p1) ||
-        (state.status !== 'playing' && state.status !== 'over')
-      )
-        throw outdatedTable();
-      version = game.version;
-      const stored = game.result as {
-        winner?: PlayerId;
-        reason?: 'puntos' | 'abandono';
-        bySeat?: PlayerId | null;
-      } | null;
-      if (stored?.winner) {
-        result = {
-          winner: stored.winner,
-          reason: stored.reason ?? 'puntos',
-          bySeat: stored.bySeat ?? null,
-        };
-      } else if (state.status === 'over' && state.winner) {
-        result = {
-          winner: state.winner,
-          reason: 'puntos',
-          bySeat: state.lastEvent.by,
-        };
-      }
-      if (
-        (row.status === 'finished') !== Boolean(result) ||
-        (result && !seats.has(result.winner))
-      )
-        throw outdatedTable();
+      ({ state, version, result } = this.readDuelGame(game, row.status));
     }
     const match: ActiveMatch = {
       tableId: row.id,
@@ -291,11 +284,9 @@ export class MatchManager {
       seats,
       rematchVotes: new Set((row.rematchVotes as PlayerId[] | null) ?? []),
       rematchNewCode: null,
-      turnTimer: null,
-      turnDeadlineAt: null,
-      turnKind: null,
-      graceTimer: null,
-      graceSeat: null,
+      clock: null,
+      timer: null,
+      checkStoredGame: false,
       chain: Promise.resolve(),
     };
     const [rematchRow] = row.newTableId
@@ -310,10 +301,6 @@ export class MatchManager {
     return match;
   }
 
-  roomFor(code: string): string {
-    return `mesa:${code.trim().toUpperCase()}`;
-  }
-
   /* ------------------------- comandos ------------------------- */
 
   /** Ejecuta un comando de jugador con idempotencia y persistencia. */
@@ -326,16 +313,15 @@ export class MatchManager {
   ): Promise<CommandOutcome> {
     const match = await this.getOrLoad(tableId);
     return this.withLock(match, async () => {
-      if (match.status !== 'playing') {
-        return { ok: false, error: 'La partida no está en curso.' };
-      }
-      const seat = this.seatOf(match, userId);
-      if (!seat || !match.seats.get(seat)?.socketIds.has(socketId))
-        return { ok: false, error: 'No estás sentado en esta mesa.' };
+      const seat = await this.requirePeer(match, userId, socketId);
 
-      // Idempotencia: commandId repetido = mismo resultado, sin duplicar.
       const [existing] = await this.db
-        .select({ seq: gameEvents.seq })
+        .select({
+          seq: gameEvents.seq,
+          actor: gameEvents.actor,
+          action: gameEvents.action,
+          server: gameEvents.server,
+        })
         .from(gameEvents)
         .where(
           and(
@@ -345,7 +331,16 @@ export class MatchManager {
         )
         .limit(1);
       if (existing) {
-        return { ok: true, duplicate: true, seq: match.version };
+        if (
+          existing.actor !== seat ||
+          existing.server ||
+          !isDeepStrictEqual(existing.action, action)
+        )
+          return { ok: false, error: 'Esa orden ya se usó con otra jugada.' };
+        return { ok: true, duplicate: true, seq: existing.seq };
+      }
+      if (match.status !== 'playing') {
+        return { ok: false, error: 'La partida no está en curso.' };
       }
 
       let next: MatchState;
@@ -364,7 +359,7 @@ export class MatchManager {
         next,
         server: false,
       });
-      this.afterTransition(match);
+      await this.refresh(match, true);
       return { ok: true, seq: match.version };
     });
   }
@@ -375,52 +370,55 @@ export class MatchManager {
     tableId: string,
     userId: string,
     socketId: string,
-  ): Promise<ActiveMatch> {
+    confirm: (snapshot: MatchSnapshot) => void,
+  ): Promise<void> {
     const match = await this.getOrLoad(tableId);
     return this.withLock(match, async () => {
       const seat = this.seatOf(match, userId);
-      if (!seat)
-        throw new ManagerError('sin_asiento', 'Sin asiento en esta mesa.');
-      const runtime = match.seats.get(seat) as SeatRuntime;
-      const wasOffline = !runtime.online;
-      runtime.online = true;
+      if (!seat) throw noSeat();
+      const runtime = match.seats.get(seat)!;
+      const alreadyJoined = runtime.socketIds.has(socketId);
+      let registered = alreadyJoined;
       runtime.socketIds.add(socketId);
-      await this.db
-        .update(tableSeats)
-        .set({ lastSeenAt: new Date(), leftAt: null })
-        .where(and(eq(tableSeats.tableId, tableId), eq(tableSeats.seat, seat)));
-      if (
-        match.status === 'waiting' &&
-        match.seats.size === 2 &&
-        [...match.seats.values()].every((member) => member.online) &&
-        (await this.duelPresent(match))
-      ) {
-        await this.startMatch(match);
-        return match;
-      }
-      if (wasOffline && match.status === 'playing') {
-        // Solo cuenta como "reconexión" si volvés tras dejar tu turno
-        // colgado (había gracia armada): entrar por primera vez no cuenta.
-        const hadGrace = match.graceSeat === seat;
-        if (hadGrace) {
-          this.clearGrace(match);
-          runtime.reconnects += 1;
-          await this.db
-            .update(tableSeats)
-            .set({ reconnects: runtime.reconnects })
-            .where(
-              and(eq(tableSeats.tableId, tableId), eq(tableSeats.seat, seat)),
-            );
-          if (runtime.reconnects > this.config.maxReconnects) {
-            await this.forfeit(match, seat, 'demasiadas reconexiones');
-            return match;
+      try {
+        const presence = await this.validatePeers(match);
+        if (!presence.peers.has(socketId)) {
+          this.updateLive(match, presence);
+          throw invalidSession();
+        }
+        // Solo se computa como reconexión la vuelta del actor que estaba en gracia.
+        const resumed =
+          match.clock?.kind === 'grace' && match.clock.seat === seat;
+        const reconnects = runtime.reconnects + Number(resumed);
+        if (resumed && reconnects > this.config.maxReconnects) {
+          await this.forfeit(
+            match,
+            seat,
+            'demasiadas reconexiones',
+            reconnects,
+          );
+        } else {
+          await this.markJoined(this.db, match, seat, reconnects);
+          if (resumed) {
+            match.clock = null;
+            this.reconcileClock(match);
           }
         }
+        runtime.reconnects = reconnects;
+        registered = true;
+        if (match.status === 'waiting' && match.seats.size === 2) {
+          await this.validatePeers(match);
+          if ([...match.seats.values()].every((member) => member.online))
+            await this.startMatch(match);
+        }
+        const peers = await this.refresh(match, true);
+        const peer = peers.get(socketId);
+        if (!peer || !this.canEmit(match, peer)) throw invalidSession();
+        confirm(this.snapshotFor(match, seat));
+      } catch (error) {
+        if (!registered) runtime.socketIds.delete(socketId);
+        throw error;
       }
-      if (match.status === 'playing' && !match.turnTimer && !match.graceTimer)
-        this.armTimers(match);
-      this.broadcast(match);
-      return match;
     });
   }
 
@@ -435,24 +433,49 @@ export class MatchManager {
       if (this.stopped) return;
       const seat = this.seatOf(match, userId);
       if (!seat) return;
-      const runtime = match.seats.get(seat) as SeatRuntime;
-      runtime.socketIds.delete(socketId);
-      if (runtime.socketIds.size > 0) return;
-      runtime.online = false;
-      await this.db
-        .update(tableSeats)
-        .set({ lastSeenAt: new Date() })
-        .where(and(eq(tableSeats.tableId, tableId), eq(tableSeats.seat, seat)));
-      if (match.status !== 'playing') {
-        this.broadcast(match);
+      const runtime = match.seats.get(seat)!;
+      if (!runtime.socketIds.delete(socketId)) return;
+      if (runtime.socketIds.size === 0) {
+        await this.db
+          .update(tableSeats)
+          .set({ lastSeenAt: new Date() })
+          .where(
+            and(eq(tableSeats.tableId, tableId), eq(tableSeats.seat, seat)),
+          );
+      }
+      await this.refresh(match);
+    });
+  }
+
+  async duelForMeta(tableId: string): Promise<ActiveMatch> {
+    const match = await this.getOrLoad(tableId);
+    await this.withLock(match, async () => {
+      if (
+        match.timer ||
+        [...match.seats.values()].some((member) => member.online)
+      )
+        await this.refresh(match);
+    });
+    return match;
+  }
+
+  async greet(
+    tableId: string,
+    userId: string,
+    socketId: string,
+    text: Greeting,
+  ): Promise<void> {
+    const match = this.matches.get(tableId);
+    if (!match) return;
+    await this.withLock(match, async () => {
+      const peers = await this.refresh(match);
+      const sender = peers.get(socketId);
+      if (sender?.member.userId !== userId || !this.canEmit(match, sender))
         return;
+      for (const peer of peers.values()) {
+        if (peer !== sender && this.canEmit(match, peer))
+          peer.socket.emit('mesa:saludo', { from: sender.name, text });
       }
-      // Si le tocaba actuar al que se fue, corre la gracia de desconexión.
-      if (this.actorToMove(match) === seat) {
-        this.clearTurnTimer(match);
-        this.armGrace(match, seat);
-      }
-      this.broadcast(match);
     });
   }
 
@@ -469,20 +492,18 @@ export class MatchManager {
       const seat = this.seatOf(match, userId);
       if (!seat || !match.seats.get(seat)?.socketIds.has(socketId))
         return match.status;
+      await this.requirePeer(match, userId, socketId);
       if (match.status === 'playing') {
         await this.forfeit(match, seat, 'abandonó la mesa');
+        await this.refresh(match, true);
         return match.status;
       }
       await this.db
         .update(tableSeats)
         .set({ leftAt: new Date() })
         .where(and(eq(tableSeats.tableId, tableId), eq(tableSeats.seat, seat)));
-      const runtime = match.seats.get(seat);
-      if (runtime) {
-        runtime.online = false;
-        runtime.socketIds.clear();
-      }
-      this.broadcast(match);
+      match.seats.get(seat)!.socketIds.clear();
+      await this.refresh(match, true);
       return match.status;
     });
   }
@@ -494,12 +515,10 @@ export class MatchManager {
   ): Promise<{ newCode: string | null }> {
     const match = await this.getOrLoad(tableId);
     return this.withLock(match, async () => {
+      const seat = await this.requirePeer(match, userId, socketId);
       if (match.status !== 'finished') {
         throw new ManagerError('sin_terminar', 'La partida sigue en curso.');
       }
-      const seat = this.seatOf(match, userId);
-      if (!seat || !match.seats.get(seat)?.socketIds.has(socketId))
-        throw new ManagerError('sin_asiento', 'Sin asiento en esta mesa.');
       if (match.rematchNewCode) return { newCode: match.rematchNewCode };
       if (!(await getFlag(this.db, 'new_tables'))) {
         throw new ManagerError(
@@ -538,11 +557,7 @@ export class MatchManager {
         });
         match.rematchVotes = votes;
         match.rematchNewCode = row.code;
-        this.broadcast(match);
-        this.io?.to(this.room(match)).emit('mesa:revancha-lista', {
-          code: row.code,
-          fromCode: match.code,
-        });
+        await this.refresh(match, true, row.code);
         return { newCode: row.code };
       }
       await this.db
@@ -550,51 +565,144 @@ export class MatchManager {
         .set({ rematchVotes: [...votes] })
         .where(eq(tables.id, tableId));
       match.rematchVotes = votes;
-      this.broadcast(match);
+      await this.refresh(match, true);
       return { newCode: null };
     });
   }
 
   /* ------------------------- internas ------------------------- */
 
-  private async duelPresent(match: ActiveMatch): Promise<boolean> {
-    const entries = [...match.seats.values()].map((member) =>
-      [...member.socketIds].flatMap((id) => {
-        const socket = this.io?.sockets.sockets.get(id);
-        const { binding, userId, sessionId } = socket?.data ?? {};
-        return socket?.connected &&
-          binding?.id === match.tableId &&
-          userId === member.userId &&
-          typeof sessionId === 'string'
-          ? [{ socket, sessionId }]
-          : [];
-      }),
+  private isBound(
+    match: ActiveMatch,
+    member: SeatRuntime,
+    socket: MesaSocket,
+  ): boolean {
+    const { binding, userId } = socket.data;
+    return (
+      socket.connected &&
+      binding?.id === match.tableId &&
+      binding.capacity === 2 &&
+      binding.seat === member.seat &&
+      userId === member.userId
     );
-    if (entries.some((sockets) => sockets.length === 0)) return false;
+  }
+
+  private canEmit(
+    match: ActiveMatch,
+    { socket, member, expiresAt }: DuelPeer,
+  ): boolean {
+    return expiresAt > Date.now() && this.isBound(match, member, socket);
+  }
+
+  private async validatePeers(match: ActiveMatch): Promise<DuelPresence> {
+    const candidates = new Map<string, MesaSocket>();
+    for (const member of match.seats.values()) {
+      for (const id of member.socketIds) {
+        const socket = this.io?.sockets.sockets.get(id);
+        if (socket && this.isBound(match, member, socket))
+          candidates.set(id, socket);
+      }
+    }
     const ids = [
       ...new Set(
-        entries.flatMap((entry) => entry.map(({ sessionId }) => sessionId)),
+        [...candidates.values()].map((socket) => socket.data.sessionId),
       ),
     ];
-    const valid = await this.db
-      .select({ id: sessions.id })
-      .from(sessions)
-      .innerJoin(users, eq(users.id, sessions.userId))
-      .where(
-        and(
-          inArray(sessions.id, ids),
-          gt(sessions.expiresAt, new Date()),
-          isNull(users.bannedAt),
-        ),
-      );
-    return entries.every((sockets) =>
-      sockets.some(
-        ({ socket, sessionId }) =>
-          socket.connected &&
-          socket.data.binding?.id === match.tableId &&
-          valid.some(({ id }) => id === sessionId),
-      ),
+    const valid = ids.length ? await tableSessions(this.db, ids) : [];
+    const sessions = new Map(valid.map((session) => [session.id, session]));
+    const peers = new Map<string, DuelPeer>();
+    let changed = false;
+    for (const member of match.seats.values()) {
+      const wasOnline = member.online;
+      for (const id of member.socketIds) {
+        const socket = candidates.get(id);
+        const session = socket && sessions.get(socket.data.sessionId);
+        if (socket && session?.userId === member.userId) {
+          const peer = {
+            socket,
+            member,
+            expiresAt: session.expiresAt.getTime(),
+            name: session.name,
+          };
+          if (this.canEmit(match, peer)) {
+            peers.set(id, peer);
+            continue;
+          }
+        }
+        member.socketIds.delete(id);
+        if (socket?.data.binding?.id === match.tableId)
+          socket.data.binding = undefined;
+      }
+      member.online = member.socketIds.size > 0;
+      changed ||= wasOnline !== member.online;
+    }
+    return { peers, changed };
+  }
+
+  private async requirePeer(
+    match: ActiveMatch,
+    userId: string,
+    socketId: string,
+  ): Promise<PlayerId> {
+    const seat = this.seatOf(match, userId);
+    if (!seat || !match.seats.get(seat)?.socketIds.has(socketId))
+      throw noSeat();
+    const peer = (await this.refresh(match)).get(socketId);
+    if (!peer || !this.canEmit(match, peer)) throw invalidSession();
+    return seat;
+  }
+
+  private async refresh(
+    match: ActiveMatch,
+    publish = false,
+    rematchCode?: string,
+  ): Promise<Map<string, DuelPeer>> {
+    const presence = await this.validatePeers(match);
+    this.updateLive(match, presence, publish, rematchCode);
+    return presence.peers;
+  }
+
+  private updateLive(
+    match: ActiveMatch,
+    presence: DuelPresence,
+    publish = false,
+    rematchCode?: string,
+  ): void {
+    const { peers, changed } = presence;
+    this.reconcileClock(match);
+    const deadlineAt = Math.min(
+      match.clock?.deadlineAt ?? Infinity,
+      ...[...peers.values()].map(({ expiresAt }) => expiresAt),
     );
+    const needsPublish = publish || changed || match.timer?.retry;
+    this.schedule(match, deadlineAt);
+    if (!needsPublish) return;
+    for (const peer of peers.values()) {
+      if (!this.canEmit(match, peer)) continue;
+      peer.socket.emit(
+        'mesa:estado',
+        this.snapshotFor(match, peer.member.seat),
+      );
+      if (rematchCode && this.canEmit(match, peer))
+        peer.socket.emit('mesa:revancha-lista', {
+          code: rematchCode,
+          fromCode: match.code,
+        });
+    }
+  }
+
+  private markJoined(
+    db: Pick<DbHandle['db'], 'update'>,
+    match: ActiveMatch,
+    seat: PlayerId,
+    reconnects: number,
+  ) {
+    return db
+      .update(tableSeats)
+      .set({ lastSeenAt: new Date(), leftAt: null, reconnects })
+      .where(
+        and(eq(tableSeats.tableId, match.tableId), eq(tableSeats.seat, seat)),
+      );
   }
 
   private async startMatch(match: ActiveMatch): Promise<void> {
@@ -616,8 +724,80 @@ export class MatchManager {
     match.state = state;
     match.version = 0;
     match.status = 'playing';
-    this.armTimers(match);
-    this.broadcast(match);
+    this.reconcileClock(match);
+  }
+
+  private readDuelGame(
+    game: typeof games.$inferSelect | undefined,
+    status: string,
+  ): Pick<ActiveMatch, 'state' | 'version' | 'result'> {
+    if (
+      !game ||
+      game.rulesVersion !== 'v1' ||
+      (status !== 'playing' && status !== 'finished') ||
+      (game.state as Partial<MatchState> | null)?.rulesVersion !== 'v1'
+    )
+      throw outdatedTable();
+    const state = game.state as MatchState;
+    if (
+      !Array.isArray(state.hand?.hands?.p0) ||
+      !Array.isArray(state.hand?.hands?.p1) ||
+      (state.status !== 'playing' && state.status !== 'over')
+    )
+      throw outdatedTable();
+    const stored = game.result as Partial<MatchResult> | null;
+    let result: MatchResult | null = null;
+    if (stored?.winner)
+      result = {
+        winner: stored.winner,
+        reason: stored.reason ?? 'puntos',
+        bySeat: stored.bySeat ?? null,
+      };
+    else if (state.status === 'over' && state.winner)
+      result = {
+        winner: state.winner,
+        reason: 'puntos',
+        bySeat: state.lastEvent.by,
+      };
+    if (
+      (status === 'finished') !== Boolean(result) ||
+      (result && result.winner !== 'p0' && result.winner !== 'p1')
+    )
+      throw outdatedTable();
+    return { state, version: game.version, result };
+  }
+
+  private async writeGame(
+    match: ActiveMatch,
+    write: (tx: Tx) => Promise<void>,
+  ): Promise<void> {
+    try {
+      await this.db.transaction(write);
+    } catch (err) {
+      // El commit puede haberse aplicado aunque se haya perdido su respuesta.
+      match.checkStoredGame = true;
+      throw err;
+    }
+  }
+
+  private async restoreCommittedGame(match: ActiveMatch): Promise<boolean> {
+    if (!match.checkStoredGame) return false;
+    const [stored] = await this.db
+      .select({ game: games, status: tables.status })
+      .from(tables)
+      .innerJoin(games, eq(games.tableId, tables.id))
+      .where(eq(tables.id, match.tableId));
+    if (
+      !stored ||
+      (stored.status !== 'playing' && stored.status !== 'finished')
+    )
+      throw outdatedTable();
+    const game = this.readDuelGame(stored.game, stored.status);
+    match.checkStoredGame = false;
+    if (game.version === match.version && stored.status === match.status)
+      return false;
+    Object.assign(match, game, { status: stored.status, clock: null });
+    return true;
   }
 
   private async persistTransition(
@@ -631,7 +811,7 @@ export class MatchManager {
     },
   ): Promise<void> {
     const seq = match.version + 1;
-    await this.db.transaction(async (tx) => {
+    await this.writeGame(match, async (tx) => {
       await tx.insert(gameEvents).values({
         tableId: match.tableId,
         seq,
@@ -664,10 +844,12 @@ export class MatchManager {
           .update(tables)
           .set({ status: 'finished', finishedAt: new Date() })
           .where(eq(tables.id, match.tableId));
+        await bumpMetric(tx, 'matches_completed');
       }
     });
     match.state = op.next;
     match.version = seq;
+    match.clock = null;
     if (op.next.status === 'over' && op.next.winner) {
       match.status = 'finished';
       match.result = {
@@ -675,15 +857,8 @@ export class MatchManager {
         reason: 'puntos',
         bySeat: op.actor,
       };
-      this.clearTurnTimer(match);
-      this.clearGrace(match);
-      await bumpMetric(this.db, 'matches_completed');
     }
-  }
-
-  private afterTransition(match: ActiveMatch): void {
-    if (match.status === 'playing') this.armTimers(match);
-    this.broadcast(match);
+    this.reconcileClock(match);
   }
 
   private seatOf(match: ActiveMatch, userId: string): PlayerId | null {
@@ -700,103 +875,110 @@ export class MatchManager {
     return match.state.hand.toPlay;
   }
 
-  private armTimers(match: ActiveMatch): void {
-    if (this.stopped) return;
-    this.clearTurnTimer(match);
-    if (match.status !== 'playing') return;
-    // Si el que debe actuar está desconectado, manda la gracia, no el turno.
-    const seat = this.actorToMove(match);
-    const runtime = match.seats.get(seat);
-    if (!runtime?.online && runtime) {
-      this.armGrace(match, seat);
+  private reconcileClock(match: ActiveMatch): void {
+    if (match.status !== 'playing') {
+      match.clock = null;
       return;
     }
-    const pending = match.state.hand.pending;
-    const kind: 'play' | 'respond' = pending ? 'respond' : 'play';
-    const seconds =
-      kind === 'play'
-        ? this.config.turnPlaySeconds
-        : this.config.turnRespondSeconds;
-    const deadlineAt = Date.now() + seconds * 1000;
-    match.turnKind = kind;
-    match.turnDeadlineAt = deadlineAt;
-    match.turnTimer = setTimeout(() => {
-      void this.onTurnTimeout(match.tableId, seat, kind, deadlineAt);
-    }, seconds * 1000);
-    match.turnTimer.unref?.();
+    const seat = this.actorToMove(match);
+    const kind = !match.seats.get(seat)?.online
+      ? 'grace'
+      : match.state.hand.pending
+        ? 'respond'
+        : 'play';
+    if (match.clock?.seat === seat && match.clock.kind === kind) return;
+    const seconds = {
+      grace: this.config.graceSeconds,
+      play: this.config.turnPlaySeconds,
+      respond: this.config.turnRespondSeconds,
+    }[kind];
+    match.clock = { seat, kind, deadlineAt: Date.now() + seconds * 1000 };
   }
 
-  private async onTurnTimeout(
-    tableId: string,
-    seat: PlayerId,
-    kind: 'play' | 'respond',
+  private schedule(
+    match: ActiveMatch,
     deadlineAt: number,
-  ): Promise<void> {
-    const match = this.matches.get(tableId);
-    if (!match || match.status !== 'playing') return;
-    if (match.turnDeadlineAt !== deadlineAt) return; // timer obsoleto
-    await this.withLock(match, async () => {
-      if (match.status !== 'playing' || match.turnDeadlineAt !== deadlineAt)
-        return;
-      if (this.actorToMove(match) !== seat) return;
-      const legal = legalActions(match.state, seat);
-      let action: Action | null = null;
-      if (kind === 'respond') {
-        if (legal.some((a) => a.type === 'noQuiero'))
-          action = { type: 'noQuiero' };
-      } else {
-        // Juega la carta más baja disponible (determinista y documentado).
-        const plays = legal.filter((a) => a.type === 'play');
-        if (plays.length > 0) {
-          const hand = match.state.hand.hands[seat];
-          const sorted = [...hand].sort(
-            (a, b) => cardWeight(a) - cardWeight(b) || a.rank - b.rank,
-          );
-          const lowest = sorted[0];
-          action = {
-            type: 'play',
-            card: `${lowest.rank}-${lowest.suit.slice(0, -1)}`,
-          };
-        }
-      }
-      if (!action && legal.some((a) => a.type === 'mazo'))
-        action = { type: 'mazo' };
-      if (!action) return;
-      const next = applyAction(match.state, seat, action);
-      await this.persistTransition(match, {
-        commandId: randomUUID(),
-        actor: seat,
-        action,
-        next,
-        server: true,
-      });
-      this.afterTransition(match);
-    });
+    retry = false,
+  ): void {
+    if (this.stopped || this.matches.get(match.tableId) !== match) return;
+    if (match.timer?.at === deadlineAt && match.timer.retry === retry) return;
+    this.clearTimer(match);
+    if (!Number.isFinite(deadlineAt)) return;
+    const timer = setTimeout(
+      () => {
+        void withTableLock(match, async () => {
+          if (this.stopped || match.timer?.handle !== timer) return;
+          match.timer = null;
+          try {
+            const restored = await this.restoreCommittedGame(match);
+            const presence = await this.validatePeers(match);
+            if (this.stopped || this.matches.get(match.tableId) !== match)
+              return;
+            this.reconcileClock(match);
+            const clock = match.clock;
+            if (clock && clock.deadlineAt <= Date.now()) {
+              await this.expireDecision(match, clock);
+              await this.refresh(match, true);
+            } else {
+              this.updateLive(match, presence, retry || restored);
+            }
+          } catch (err) {
+            console.error('Error en el reloj del duelo');
+            if (!(err instanceof ManagerError))
+              this.schedule(match, Date.now() + (retry ? 1000 : 250), true);
+          }
+        });
+      },
+      Math.min(2_147_483_647, Math.max(0, deadlineAt - Date.now())),
+    );
+    timer.unref();
+    match.timer = { handle: timer, at: deadlineAt, retry };
   }
 
-  private armGrace(match: ActiveMatch, seat: PlayerId): void {
-    if (this.stopped || (match.graceTimer && match.graceSeat === seat)) return;
-    this.clearGrace(match);
-    match.graceSeat = seat;
-    const timer = setTimeout(() => {
-      void this.withLock(match, async () => {
-        if (match.graceTimer !== timer) return;
-        const runtime = match.seats.get(seat);
-        if (!runtime || runtime.online || match.status !== 'playing') return;
-        await this.forfeit(match, seat, 'se agotó el tiempo de reconexión');
-      });
-    }, this.config.graceSeconds * 1000);
-    timer.unref?.();
-    match.graceTimer = timer;
+  private async expireDecision(
+    match: ActiveMatch,
+    { seat, kind }: DuelClock,
+  ): Promise<void> {
+    if (kind === 'grace') {
+      await this.forfeit(match, seat, 'se agotó el tiempo de reconexión');
+      return;
+    }
+    const legal = legalActions(match.state, seat);
+    let action: Action | undefined;
+    if (kind === 'respond') {
+      action = legal.find((candidate) => candidate.type === 'noQuiero');
+    } else {
+      // Juega la carta más baja disponible (determinista y documentado).
+      const [lowest] = [...match.state.hand.hands[seat]].sort(
+        (a, b) => cardWeight(a) - cardWeight(b) || a.rank - b.rank,
+      );
+      if (lowest && legal.some((candidate) => candidate.type === 'play'))
+        action = {
+          type: 'play',
+          card: `${lowest.rank}-${lowest.suit.slice(0, -1)}`,
+        };
+    }
+    action ??= legal.find((candidate) => candidate.type === 'mazo');
+    if (!action) throw outdatedTable();
+    await this.persistTransition(match, {
+      commandId: randomUUID(),
+      actor: seat,
+      action,
+      next: applyAction(match.state, seat, action),
+      server: true,
+    });
   }
 
   private async forfeit(
     match: ActiveMatch,
     seat: PlayerId,
     detail: string,
+    reconnects?: number,
   ): Promise<void> {
     const winner = other(seat);
-    await this.db.transaction(async (tx) => {
+    await this.writeGame(match, async (tx) => {
+      if (reconnects !== undefined)
+        await this.markJoined(tx, match, seat, reconnects);
       await tx
         .update(games)
         .set({
@@ -814,54 +996,20 @@ export class MatchManager {
         .update(tables)
         .set({ status: 'finished', finishedAt: new Date() })
         .where(eq(tables.id, match.tableId));
+      await bumpMetric(tx, 'match_abandons');
+      await bumpMetric(tx, 'matches_completed');
     });
     match.status = 'finished';
     match.result = { winner, reason: 'abandono', bySeat: seat };
-    this.clearTurnTimer(match);
-    this.clearGrace(match);
-    await bumpMetric(this.db, 'match_abandons');
-    await bumpMetric(this.db, 'matches_completed');
-    this.broadcast(match);
+    match.clock = null;
   }
 
-  private clearTurnTimer(match: ActiveMatch): void {
-    if (match.turnTimer) clearTimeout(match.turnTimer);
-    match.turnTimer = null;
-    match.turnDeadlineAt = null;
-    match.turnKind = null;
+  private clearTimer(match: ActiveMatch): void {
+    if (match.timer) clearTimeout(match.timer.handle);
+    match.timer = null;
   }
 
-  private clearGrace(match: ActiveMatch): void {
-    if (match.graceTimer) clearTimeout(match.graceTimer);
-    match.graceTimer = null;
-    match.graceSeat = null;
-  }
-
-  private room(match: ActiveMatch): string {
-    return `mesa:${match.code}`;
-  }
-
-  /** Emite la vista del duelo por vínculo vigente. */
-  broadcast(match: ActiveMatch): void {
-    if (!this.io) return;
-    for (const member of match.seats.values()) {
-      for (const id of member.socketIds) {
-        const socket = this.io.sockets.sockets.get(id);
-        const binding = socket?.data.binding;
-        if (
-          socket?.connected &&
-          binding?.id === match.tableId &&
-          binding.seat === member.seat &&
-          binding.capacity === 2 &&
-          socket.data.userId === member.userId
-        ) {
-          socket.emit('mesa:estado', this.snapshotFor(match, member.seat));
-        }
-      }
-    }
-  }
-
-  snapshotFor(match: ActiveMatch, seat: PlayerId) {
+  private snapshotFor(match: ActiveMatch, seat: PlayerId) {
     return buildSnapshot(
       {
         code: match.code,
@@ -875,11 +1023,11 @@ export class MatchManager {
         })),
         result: this.resultView(match),
         timers:
-          match.turnKind && match.turnDeadlineAt
+          match.clock && match.clock.kind !== 'grace'
             ? {
-                kind: match.turnKind,
-                seat: this.actorToMove(match),
-                deadlineAt: match.turnDeadlineAt,
+                kind: match.clock.kind,
+                seat: match.clock.seat,
+                deadlineAt: match.clock.deadlineAt,
               }
             : null,
         rematchVotes: [...match.rematchVotes],
@@ -894,9 +1042,18 @@ export class MatchManager {
     return match.result;
   }
 
-  /** Ejecuta fn con el mutex de la mesa. */
-  async withLock<T>(match: ActiveMatch, fn: () => Promise<T>): Promise<T> {
-    return withTableLock(match, fn);
+  private withLock<T>(match: ActiveMatch, fn: () => Promise<T>): Promise<T> {
+    return withTableLock(match, async () => {
+      try {
+        if (await this.restoreCommittedGame(match))
+          await this.refresh(match, true);
+        return await fn();
+      } catch (error) {
+        if (!(error instanceof ManagerError))
+          this.schedule(match, Date.now() + 250, true);
+        throw error;
+      }
+    });
   }
 
   private humanize(code: string): string {
@@ -917,19 +1074,13 @@ export class MatchManager {
   /** Solo pruebas: vacía el registro en memoria (simula reinicio). */
   clearMemoryForTests(): void {
     this.teams.clearMemory();
-    for (const match of this.matches.values()) {
-      this.clearTurnTimer(match);
-      this.clearGrace(match);
-    }
+    for (const match of this.matches.values()) this.clearTimer(match);
     this.matches.clear();
   }
 
   async shutdown(): Promise<void> {
     this.stopped = true;
-    for (const match of this.matches.values()) {
-      this.clearTurnTimer(match);
-      this.clearGrace(match);
-    }
+    for (const match of this.matches.values()) this.clearTimer(match);
     await Promise.all([
       this.teams.shutdown(),
       ...Array.from(this.matches.values(), ({ chain }) => chain),

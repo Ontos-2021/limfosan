@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { inspect } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   Action,
@@ -18,12 +19,22 @@ import {
   type ClientSocket,
   type TestStack,
 } from './helpers.js';
-import { gameEvents, games, tableSeats, tables } from '../src/db/index.js';
+import { createSession } from '../src/auth/sessions.js';
+import {
+  gameEvents,
+  games,
+  sessions,
+  tableSeats,
+  tables,
+  users,
+} from '../src/db/index.js';
+import type { TeamClock } from '../src/game/team-state.js';
 import {
   buildDeck,
   cardId,
   cardLabel,
   tableOrder,
+  type TeamMatch,
 } from '@limfosan/juego-truco';
 import { setFlag } from '../src/flags.js';
 import * as teams from './team-fixtures.js';
@@ -345,35 +356,73 @@ describe('partida en línea entre dos sockets', () => {
     }
   }, 120000);
 
-  it('commandId repetido no duplica el efecto', async () => {
+  it('C10 · el duelo conserva el autor, la jugada y la secuencia del comando aun después del cierre', async () => {
     const a = await makeGuest('Dup A');
     const b = await makeGuest('Dup B');
     const code = await createTable(a);
     const pa = await joinTable(a, code);
     const pb = await joinTable(b, code);
     try {
-      const snap = pa.last();
-      const play = snap.allowed.find((x) => x.type === 'play');
-      expect(play).toBeDefined();
-      const commandId = randomUUID();
-      const first = await emitAck<{ ok: boolean; seq?: number }>(
-        pa.socket,
-        'mesa:accion',
-        { commandId, action: play as Action },
-      );
-      expect(first.ok).toBe(true);
-      const second = await emitAck<{ ok: boolean; duplicate?: boolean }>(
-        pa.socket,
-        'mesa:accion',
-        { commandId, action: play as Action },
-      );
-      expect(second.ok).toBe(true);
-      expect(second.duplicate).toBe(true);
+      await expect.poll(() => pa.last().table.status).toBe('playing');
+      const [play, otherCard] = pa
+        .last()
+        .allowed.filter((action) => action.type === 'play');
+      const payload = { commandId: randomUUID(), action: play };
+      const first = await emitAck<ActionAck>(pa.socket, 'mesa:accion', payload);
+      expect(first).toEqual({ ok: true, seq: 1 });
+      const rival = await waitSeq(pb, 1);
+      expect(
+        await emitAck<ActionAck>(pb.socket, 'mesa:accion', {
+          commandId: randomUUID(),
+          action: rival.allowed.find((action) => action.type === 'play'),
+        }),
+      ).toEqual({ ok: true, seq: 2 });
+      for (const phase of ['playing', 'finished'] as const) {
+        if (phase === 'finished') {
+          expect(await emitAck<ActionAck>(pa.socket, 'mesa:salir')).toEqual({
+            ok: true,
+          });
+          expect(pa.last().result?.reason).toBe('abandono');
+        }
+        expect(
+          await emitAck<ActionAck>(pa.socket, 'mesa:accion', payload),
+        ).toEqual({
+          ok: true,
+          duplicate: true,
+          seq: 1,
+        });
+        for (const [socket, action] of [
+          [pb.socket, play],
+          [pa.socket, otherCard],
+        ] as const) {
+          const reply = await emitAck<ActionAck>(socket, 'mesa:accion', {
+            ...payload,
+            action,
+          });
+          expect(reply).toEqual({
+            ok: false,
+            error: expect.stringContaining('otra jugada'),
+          });
+        }
+      }
       const rows = await stack.handle.db
         .select()
         .from(gameEvents)
-        .where(eq(gameEvents.commandId, commandId));
-      expect(rows).toHaveLength(1);
+        .orderBy(gameEvents.seq);
+      expect(
+        rows.map(({ commandId, actor, action, seq }) => ({
+          commandId,
+          actor,
+          action,
+          seq,
+        }))[0],
+      ).toEqual({
+        commandId: payload.commandId,
+        actor: 'p0',
+        action: play,
+        seq: 1,
+      });
+      expect(rows).toHaveLength(2);
     } finally {
       pa.socket.disconnect();
       pb.socket.disconnect();
@@ -474,6 +523,128 @@ describe('recuperación ante reinicio', () => {
 });
 
 describe('abandono, revancha y saludos', () => {
+  it.each(['cerrada', 'vencida'] as const)(
+    'el duelo excluye una sesión pasiva %s de los estados, saludos y revancha aunque su otra sesión siga',
+    async (loss) => {
+      const a = await makeGuest('Titular A');
+      const b = await makeGuest('Titular B');
+      const { session, csrfToken } = await createSession(
+        stack.handle.db,
+        a.userId,
+        1,
+        null,
+      );
+      const code = await createTable(a);
+      const pa = await joinTable(a, code);
+      const passive = await teams.connectPeer(stack, {
+        ...a,
+        cookie: `mesa_sid=${session.id}`,
+        csrf: csrfToken,
+      });
+      try {
+        expect(
+          await emitAck<JoinResult>(passive.socket, 'mesa:unirse', { code }),
+        ).toMatchObject({ ok: true });
+        const pb = await joinTable(b, code);
+        try {
+          await expect
+            .poll(() =>
+              passive.inbox.some(
+                ({ event, body }) =>
+                  event === 'mesa:estado' &&
+                  (body as MatchSnapshot).table.status === 'playing',
+              ),
+            )
+            .toBe(true);
+          await expect.poll(() => pa.last().table.status).toBe('playing');
+          const before = passive.inbox.length;
+          if (loss === 'cerrada') {
+            await request(stack.app)
+              .post('/api/auth/logout')
+              .set('Cookie', passive.identity.cookie)
+              .set('x-csrf-token', csrfToken)
+              .expect(200);
+          } else {
+            await stack.handle.db
+              .update(sessions)
+              .set({ expiresAt: new Date(0) })
+              .where(eq(sessions.id, session.id));
+          }
+          expect(
+            await emitAck<ActionAck>(pa.socket, 'mesa:accion', {
+              commandId: randomUUID(),
+              action: pa
+                .last()
+                .allowed.find((action) => action.type === 'play'),
+            }),
+          ).toEqual({ ok: true, seq: 1 });
+          const next = await waitSeq(pb, 1);
+          expect(next.seats.find(({ seat }) => seat === 'p0')?.online).toBe(
+            true,
+          );
+          expect((await waitSeq(pa, 1)).hand.myCards).toHaveLength(2);
+          const greeting = vi.fn();
+          pa.socket.on('mesa:saludo', greeting);
+          pb.socket.emit('mesa:saludo', { text: '¡Buena mano!' });
+          await expect.poll(() => greeting.mock.calls.length).toBe(1);
+          expect(await emitAck<ActionAck>(pa.socket, 'mesa:salir')).toEqual({
+            ok: true,
+          });
+          const noticeA = vi.fn();
+          const noticeB = vi.fn();
+          pa.socket.on('mesa:revancha-lista', noticeA);
+          pb.socket.on('mesa:revancha-lista', noticeB);
+          for (const player of [pa, pb]) {
+            expect(
+              await emitAck<ActionAck>(player.socket, 'mesa:revancha'),
+            ).toEqual({ ok: true });
+          }
+          await expect.poll(() => noticeB.mock.calls.length).toBe(1);
+          expect(noticeA.mock.calls).toEqual(noticeB.mock.calls);
+          expect(noticeB).toHaveBeenCalledWith({
+            code: expect.stringMatching(/^[A-Z0-9]{6}$/),
+            fromCode: code,
+          });
+          expect(passive.inbox.slice(before)).toEqual([]);
+        } finally {
+          pb.socket.disconnect();
+        }
+      } finally {
+        passive.socket.disconnect();
+        pa.socket.disconnect();
+      }
+    },
+  );
+
+  it('el rival baneado y pasivo pierde presencia antes de difundir el estado del duelo', async () => {
+    const a = await makeGuest('Sigue jugando');
+    const b = await makeGuest('Pierde acceso');
+    const code = await createTable(a);
+    const pa = await joinTable(a, code);
+    const pb = await joinTable(b, code);
+    try {
+      await expect.poll(() => pa.last().table.status).toBe('playing');
+      const before = pb.snapshots.length;
+      await stack.handle.db
+        .update(users)
+        .set({ bannedAt: new Date() })
+        .where(eq(users.id, b.userId));
+      expect(
+        await emitAck<ActionAck>(pa.socket, 'mesa:accion', {
+          commandId: randomUUID(),
+          action: pa.last().allowed.find((action) => action.type === 'play'),
+        }),
+      ).toEqual({ ok: true, seq: 1 });
+      const view = await waitSeq(pa, 1);
+      expect(view.seats.find(({ seat }) => seat === 'p1')?.online).toBe(false);
+      expect(view.timers).toBeNull();
+      expect(pb.snapshots).toHaveLength(before);
+    } finally {
+      pa.socket.disconnect();
+      pb.socket.disconnect();
+    }
+  });
+
   it('salir a mitad de partida es abandono inmediato', async () => {
     const a = await makeGuest('Sale A');
     const b = await makeGuest('Queda B');
@@ -610,6 +781,55 @@ describe('abandono, revancha y saludos', () => {
       pc.disconnect();
     }
   });
+
+  it.each(['playing', 'finished'] as const)(
+    'C11 · un duelo repartido en %s sin sus dos titulares se rechaza sin entregar cartas ni rellenar el cupo',
+    async (phase) => {
+      const a = await makeGuest('Titular del duelo');
+      const b = await makeGuest('Rival que falta');
+      const code = await createTable(a);
+      const pa = await joinTable(a, code);
+      const pb = await joinTable(b, code);
+      try {
+        if (phase === 'finished') {
+          expect(await emitAck<ActionAck>(pa.socket, 'mesa:salir')).toEqual({
+            ok: true,
+          });
+        }
+      } finally {
+        stack.manager.clearMemoryForTests();
+        pa.socket.disconnect();
+        pb.socket.disconnect();
+      }
+      const db = stack.handle.db;
+      const row = await teams.dbTable(stack, code);
+      expect(row.status).toBe(phase);
+      await db.delete(tableSeats).where(eq(tableSeats.userId, b.userId));
+      const pinned = await db.select().from(games);
+      const seats = await teams.dbSeats(stack, code);
+      const outsider = await teams.guest(stack, 'Sin titularidad');
+      const meta = await teams.getMeta(stack, code, a).expect(409);
+      expect(meta.body).toMatchObject({ error: 'version_mesa' });
+      for (const identity of [a, outsider]) {
+        const peer = await teams.connectPeer(stack, identity);
+        try {
+          expect(
+            await teams.ack<JoinResult>(peer.socket, 'mesa:unirse', { code }),
+          ).toEqual({
+            ok: false,
+            error: expect.stringContaining('versión'),
+          });
+          expect(peer.inbox).toEqual([]);
+        } finally {
+          peer.socket.disconnect();
+        }
+      }
+      expect(await teams.dbSeats(stack, code)).toEqual(seats);
+      expect(await teams.dbTable(stack, code)).toEqual(row);
+      expect(await db.select().from(games)).toEqual(pinned);
+      expect(await db.select().from(gameEvents)).toEqual([]);
+    },
+  );
 });
 
 describe('mesas de equipos con Postgres y sockets', () => {
@@ -722,7 +942,7 @@ describe('mesas de equipos con Postgres y sockets', () => {
     const fullSide = await teams.ack<JoinResult>(
       outsider.socket,
       'mesa:unirse',
-      { code, v: 2, side: 'A' },
+      { code, v: 2, intent: 'enter', side: 'A' },
     );
     expect(fullSide.ok).toBe(false);
     expect(fullSide.snapshot).toBeUndefined();
@@ -756,6 +976,7 @@ describe('mesas de equipos con Postgres y sockets', () => {
         teams.ack<JoinResult>(peer.socket, 'mesa:unirse', {
           code,
           v: 2,
+          intent: 'enter',
           side: 'A',
         }),
       ),
@@ -820,6 +1041,198 @@ describe('mesas de equipos con Postgres y sockets', () => {
     expect(loser.snapshots).toHaveLength(0);
   });
 
+  it.each([
+    [4, false],
+    [6, false],
+    [4, true],
+    [6, true],
+  ] as const)(
+    'una salida de espera concurrente con el último ingreso de %i se resincroniza sin abandono (revancha reservada: %s)',
+    async (capacity, reserved) => {
+      let code: string;
+      let lineup: teams.Peer[];
+      if (reserved) {
+        const previous = await teams.playingTable(stack, capacity, peers);
+        lineup = previous.next;
+        const exit = await teams.ack<ActionAck>(
+          lineup[0].socket,
+          'mesa:salir-equipo',
+          {
+            code: previous.code,
+            phase: 'playing',
+            intent: 'forfeit',
+            confirmed: true,
+          },
+        );
+        expect(exit).toEqual({ ok: true });
+        await teams.joinPeer(lineup[0], previous.code);
+        for (const peer of lineup) {
+          expect(
+            await teams.ack<ActionAck>(peer.socket, 'mesa:revancha'),
+          ).toEqual({ ok: true });
+        }
+        code = (
+          await teams.waitFor(
+            lineup[0],
+            (snap) => snap.rematch.newCode !== null,
+          )
+        ).rematch.newCode!;
+      } else {
+        lineup = [];
+        for (let i = 0; i < capacity; i++)
+          lineup.push(await connectTeam(`Carrera ${i}`));
+        code = await teams.teamTable(stack, lineup[0].identity, capacity);
+      }
+      for (let i = 0; i < capacity - 1; i++) {
+        await teams.joinPeer(
+          lineup[i],
+          code,
+          reserved || i === 0 ? undefined : i % 2 === 0 ? 'A' : 'B',
+        );
+      }
+      const leader = lineup[0];
+      const last = lineup.at(-1)!;
+      expect(leader.latest().table).toMatchObject({
+        code,
+        status: 'waiting',
+        reserved,
+      });
+      const db = stack.handle.db;
+      const transaction = db.transaction.bind(db);
+      let enteringLock!: () => void;
+      const started = new Promise<void>((resolve) => {
+        enteringLock = resolve;
+      });
+      let unblock!: () => void;
+      const release = new Promise<void>((resolve) => {
+        unblock = resolve;
+      });
+      const gate = vi
+        .spyOn(db, 'transaction')
+        .mockImplementationOnce(async (work, config) => {
+          enteringLock();
+          await release;
+          return transaction(work, config);
+        });
+      try {
+        const entering = teams.joinPeer(last, code, reserved ? undefined : 'B');
+        await Promise.race([started, entering]);
+        const leaving = teams.ack<ActionAck>(
+          leader.socket,
+          'mesa:salir-equipo',
+          {
+            code,
+            phase: 'waiting',
+            intent: 'leave',
+          },
+        );
+        unblock();
+        const [joined, rejected] = await Promise.all([entering, leaving]);
+        expect(joined.table.status).toBe('playing');
+        expect(rejected).toMatchObject({
+          ok: false,
+          error: expect.any(String),
+        });
+      } finally {
+        unblock();
+        gate.mockRestore();
+      }
+      const sync = await teams.waitFor(
+        leader,
+        (snap) => snap.table.status === 'playing',
+      );
+      expect(sync.result).toBeNull();
+      expect(sync.seats.filter(({ online }) => online)).toHaveLength(capacity);
+      expect(sync.hand?.myCards).toHaveLength(3);
+      const oldClient = await teams.ack<ActionAck>(leader.socket, 'mesa:salir');
+      expect(oldClient.ok).toBe(false);
+      for (const invalid of [
+        {
+          code: 'ZZZZZZ',
+          phase: 'playing',
+          intent: 'forfeit',
+          confirmed: true,
+        },
+        { code, phase: 'playing', intent: 'forfeit' },
+        { code, phase: 'finished', intent: 'leave' },
+      ]) {
+        expect(
+          (
+            await teams.ack<ActionAck>(
+              leader.socket,
+              'mesa:salir-equipo',
+              invalid,
+            )
+          ).ok,
+        ).toBe(false);
+      }
+      const id = (await teams.dbTable(stack, code)).id;
+      expect((await teams.dbTable(stack, code)).status).toBe('playing');
+      expect(
+        await db.select().from(gameEvents).where(eq(gameEvents.tableId, id)),
+      ).toEqual([]);
+      expect(
+        (await db.select().from(games).where(eq(games.tableId, id)))[0],
+      ).toMatchObject({ version: 0, result: null });
+    },
+  );
+
+  it('C11 · un turno eq1 alterado se rechaza antes de escribir o entregar cartas', async () => {
+    const { code, next } = await teams.playingTable(stack, 4, peers);
+    await teams.send(
+      next[0],
+      next[0].latest().allowed.find((action) => action.type === 'play')!,
+      next,
+    );
+    const db = stack.handle.db;
+    const table = await teams.dbTable(stack, code);
+    const [row] = await db
+      .select()
+      .from(games)
+      .where(eq(games.tableId, table.id));
+    const state = row.state as TeamMatch & { clock: TeamClock };
+    const corrupted = {
+      ...state,
+      hand: { ...state.hand, toPlay: 'p2' },
+      clock: { ...state.clock, seat: 'p2' },
+    };
+    await db
+      .update(games)
+      .set({ state: corrupted })
+      .where(eq(games.tableId, table.id));
+    const events = await db.select().from(gameEvents);
+    const seats = await teams.dbSeats(stack, code);
+    const player = next[2];
+    const inboxCount = player.inbox.length;
+    expect(
+      await teams.ack<ActionAck>(
+        player.socket,
+        'mesa:accion',
+        teams.command(player, {
+          type: 'play',
+          card: cardId(player.latest().hand!.myCards[0]),
+        }),
+      ),
+    ).toEqual({ ok: false, error: expect.stringContaining('versión') });
+    expect(
+      await teams.ack<JoinResult>(player.socket, 'mesa:unirse', {
+        code,
+        v: 2,
+        intent: 'resume',
+      }),
+    ).toEqual({
+      ok: false,
+      error: expect.stringContaining('versión'),
+    });
+    expect(player.inbox).toHaveLength(inboxCount);
+    expect(await db.select().from(games)).toEqual([
+      { ...row, state: corrupted },
+    ]);
+    expect(await db.select().from(gameEvents)).toEqual(events);
+    expect(await teams.dbSeats(stack, code)).toEqual(seats);
+    expect(await teams.dbTable(stack, code)).toEqual(table);
+  });
+
   it.each([4, 6] as const)(
     'C06/C08 termina por puntos y audita todos los pares de %i sesiones',
     async (capacity) => {
@@ -828,6 +1241,7 @@ describe('mesas de equipos con Postgres y sockets', () => {
       const full = await teams.ack<JoinResult>(outsider.socket, 'mesa:unirse', {
         code,
         v: 2,
+        intent: 'enter',
         side: 'A',
       });
       expect(full).toMatchObject({ ok: false, error: 'Mesa llena.' });
@@ -1005,20 +1419,28 @@ describe('mesas de equipos con Postgres y sockets', () => {
 
     const same = teams.command(a, { type: 'truco' });
     const transaction = stack.handle.db.transaction.bind(stack.handle.db);
+    const marker = 'mano privada sintética del fallo de escritura';
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const failure = vi
       .spyOn(stack.handle.db, 'transaction')
       .mockImplementationOnce((operation, config) =>
         transaction(async (tx) => {
           await operation(tx);
-          throw new Error('fallo antes de confirmar');
+          throw Object.assign(new Error(marker), { params: [marker] });
         }, config),
       );
     try {
-      expect(
-        (await teams.ack<ActionAck>(a.socket, 'mesa:accion', same)).ok,
-      ).toBe(false);
+      const failed = await teams.ack<ActionAck>(a.socket, 'mesa:accion', same);
+      expect(failed).toEqual({
+        ok: false,
+        error: 'No se pudo confirmar la jugada. Reintentá.',
+      });
+      expect(inspect([failed, log.mock.calls], { depth: null })).not.toContain(
+        marker,
+      );
     } finally {
       failure.mockRestore();
+      log.mockRestore();
     }
     expect((await stack.handle.db.select().from(games))[0]).toEqual(gameBefore);
     expect(await stack.handle.db.select().from(gameEvents)).toHaveLength(0);
@@ -1066,7 +1488,7 @@ describe('mesas de equipos con Postgres y sockets', () => {
   it('C11/C12 preserva votos, reevalúa al volver y vincula una única revancha reservada', async () => {
     const { code, next } = await teams.playingTable(stack, 4, peers);
     const [a, b, c, d] = next;
-    await teams.ack(a.socket, 'mesa:salir');
+    await teams.leavePeer(a, 'playing');
     const done = await teams.waitFor(
       d,
       (snap) => snap.result?.reason === 'abandono',
@@ -1085,7 +1507,7 @@ describe('mesas de equipos con Postgres y sockets', () => {
       (snap) => snap.rematch.votes.length === 3,
     );
     expect(almost.rematch.newCode).toBeNull();
-    await teams.ack(c.socket, 'mesa:salir');
+    await teams.leavePeer(c, 'finished');
     await teams.waitFor(d, (snap) => snap.rematch.votes.length === 2);
     await teams.joinPeer(c, code);
     await teams.ack(c.socket, 'mesa:revancha');
@@ -1135,6 +1557,7 @@ describe('mesas de equipos con Postgres y sockets', () => {
         await teams.ack<JoinResult>(outsider.socket, 'mesa:unirse', {
           code: newCode,
           v: 2,
+          intent: 'enter',
           side: 'A',
         })
       ).ok,
@@ -1143,7 +1566,7 @@ describe('mesas de equipos con Postgres y sockets', () => {
     expect(wait.table).toMatchObject({ status: 'waiting', reserved: true });
     expect(wait.hand).toBeNull();
     await teams.joinPeer(b, newCode);
-    await teams.ack(b.socket, 'mesa:salir');
+    await teams.leavePeer(b, 'waiting');
     const cancelled = await teams.waitFor(
       a,
       (snap) => snap.table.status === 'cancelled',
@@ -1159,6 +1582,7 @@ describe('mesas de equipos con Postgres y sockets', () => {
         await teams.ack<JoinResult>(outsider.socket, 'mesa:unirse', {
           code: newCode,
           v: 2,
+          intent: 'enter',
           side: 'A',
         })
       ).ok,
@@ -1243,7 +1667,7 @@ it('C11/C12 · recarga una espera reservada, reparte solo con unanimidad present
     const { code, next } = await teams.playingTable(stack, 4, peers);
     await teams.send(next[0], { type: 'truco' }, next);
     await teams.send(next[3], { type: 'noQuiero' }, next);
-    await teams.ack(next[1].socket, 'mesa:salir');
+    await teams.leavePeer(next[1], 'playing');
     await teams.waitFor(next[0], (snap) => snap.result !== null);
     await teams.joinPeer(next[1], code);
     await Promise.all(
@@ -1297,6 +1721,7 @@ it('C11/C12 · recarga una espera reservada, reparte solo con unanimidad present
       await teams.ack<JoinResult>(rejoined[3].socket, 'mesa:unirse', {
         code: newCode,
         v: 2,
+        intent: 'resume',
       }),
     ).toMatchObject({ ok: false });
     expect(

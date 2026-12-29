@@ -22,15 +22,23 @@ import {
   withTableLock,
 } from './runtime.js';
 
+interface MesaSocketData {
+  userId: string;
+  sessionId: string;
+  binding?: { id: string; code: string; seat: SeatId; capacity: 2 | 4 | 6 };
+}
+
+export type MesaIo = Server<
+  ClientToServerEvents,
+  ServerToClientEvents,
+  Record<string, never>,
+  MesaSocketData
+>;
 export type MesaSocket = Socket<
   ClientToServerEvents,
   ServerToClientEvents,
   Record<string, never>,
-  {
-    userId: string;
-    sessionId: string;
-    binding?: { id: string; code: string; seat: SeatId; capacity: 2 | 4 | 6 };
-  }
+  MesaSocketData
 >;
 
 /** Límite simple por clave para eventos de socket (una sola instancia). */
@@ -69,7 +77,7 @@ function originAllowed(config: AppConfig, origin: string | undefined): boolean {
 }
 
 export interface RoomsHandle {
-  io: Server<ClientToServerEvents, ServerToClientEvents>;
+  io: MesaIo;
   close: () => Promise<void>;
 }
 
@@ -79,13 +87,15 @@ export function attachRooms(
   db: DbHandle['db'],
   manager: MatchManager,
 ): RoomsHandle {
-  const io = new Server<ClientToServerEvents, ServerToClientEvents>(
-    httpServer,
-    {
-      path: '/socket.io/',
-      cors: { origin: false }, // mismo origen: la web la sirve este backend
-    },
-  );
+  const io = new Server<
+    ClientToServerEvents,
+    ServerToClientEvents,
+    Record<string, never>,
+    MesaSocketData
+  >(httpServer, {
+    path: '/socket.io/',
+    cors: { origin: false }, // mismo origen: la web la sirve este backend
+  });
   manager.attachIo(io);
 
   const limitConnect = makeSocketLimiter(60_000, 60);
@@ -145,8 +155,8 @@ export function attachRooms(
 
     function enqueue(work: () => Promise<void>): void {
       if (closing) return;
-      void track(withTableLock(queue, work)).catch((err: unknown) =>
-        console.error('Error al procesar el socket de mesa', err),
+      void track(withTableLock(queue, work)).catch(() =>
+        console.error('Error al procesar el socket de mesa'),
       );
     }
 
@@ -158,7 +168,6 @@ export function attachRooms(
         if (socket.data.binding === binding) socket.data.binding = undefined;
       } else {
         socket.data.binding = undefined;
-        await socket.leave(manager.roomFor(binding.code));
         await manager.socketLeft(binding.id, userId, socket.id);
       }
     }
@@ -169,7 +178,7 @@ export function attachRooms(
         auth: NonNullable<Awaited<ReturnType<typeof loadAuth>>>,
       ) => Promise<void>,
       fallback: string,
-      failure: (message: string) => T,
+      failure: (message: string, code?: string) => T,
     ) {
       if (typeof ack !== 'function') return;
       enqueue(async () => {
@@ -183,9 +192,13 @@ export function attachRooms(
           }
           await work(fresh);
         } catch (err) {
-          ack(failure(err instanceof ManagerError ? err.message : fallback));
-          if (err instanceof ManagerError && err.code === 'sesion_vencida')
-            socket.disconnect(true);
+          if (err instanceof ManagerError) {
+            ack(failure(err.message, err.code));
+            if (err.code === 'sesion_vencida') socket.disconnect(true);
+          } else {
+            console.error('Error al ejecutar un comando de mesa');
+            ack(failure(fallback));
+          }
         }
       });
     }
@@ -200,19 +213,21 @@ export function attachRooms(
               'ingreso_invalido',
               'Datos de ingreso inválidos. Revisá el código.',
             );
-          const { code, v, side } = parsed.data;
+          const { code } = parsed.data;
           const row = await manager.tableByCode(code);
-          if (row.capacity !== 2 && v !== 2) throw outdatedTable();
-          if (row.capacity === 2 && side)
+          const input = parsed.data;
+          if (row.capacity !== 2) {
+            if (!('intent' in input)) throw outdatedTable();
+            if (socket.data.binding?.id !== row.id) await detach();
+            await manager.teams.join(row.id, socket, input, ack);
+            return;
+          }
+          if ('intent' in input)
             throw new ManagerError(
               'ingreso_invalido',
               'El duelo tiene dos asientos.',
             );
           if (socket.data.binding?.id !== row.id) await detach();
-          if (row.capacity !== 2) {
-            await manager.teams.join(row.id, socket, side, ack);
-            return;
-          }
           const { seat } = await manager.joinByCode(
             code,
             userId,
@@ -220,18 +235,15 @@ export function attachRooms(
           );
           if (!socket.connected) return;
           socket.data.binding = { id: row.id, code, seat, capacity: 2 };
-          await socket.join(manager.roomFor(code));
-          const fresh = await manager.socketJoined(row.id, userId, socket.id);
-          if (
-            socket.connected &&
-            socket.data.binding?.id === row.id &&
-            fresh.seats.get(seat)?.userId === userId
-          ) {
-            ack({ ok: true, snapshot: manager.snapshotFor(fresh, seat) });
-          }
+          await manager.socketJoined(row.id, userId, socket.id, (snapshot) =>
+            ack({ ok: true, snapshot }),
+          );
         },
         'No se pudo unir a la mesa.',
-        (error) => ({ ok: false, error }),
+        (error, reason) =>
+          reason === 'sin_reserva'
+            ? { ok: false, error, code: 'sin_reserva' as const }
+            : { ok: false, error },
       );
     });
 
@@ -327,13 +339,8 @@ export function attachRooms(
       const parsed = GreetingSchema.safeParse(payload);
       if (!parsed.success) return;
       enqueue(async () => {
-        const fresh = await loadAuth(db, sessionId);
-        if (!fresh || !socket.connected || socket.data.binding !== binding)
-          return;
-        socket.to(manager.roomFor(binding.code)).emit('mesa:saludo', {
-          from: fresh.user.displayName,
-          text: parsed.data.text,
-        });
+        if (!socket.connected || socket.data.binding !== binding) return;
+        await manager.greet(binding.id, userId, socket.id, parsed.data.text);
       });
     });
 
@@ -346,9 +353,22 @@ export function attachRooms(
             const status = await manager.leave(binding.id, userId, socket.id);
             if (status !== 'finished') await detach();
           } else if (binding) {
-            await manager.teams.leave(binding.id, socket);
-            await detach();
+            throw outdatedTable();
           }
+          ack({ ok: true });
+        },
+        'No se pudo salir de la mesa. Reintentá.',
+        (error) => ({ ok: false, error }),
+      );
+    });
+
+    socket.on('mesa:salir-equipo', (payload, ack) => {
+      handle(
+        ack,
+        async () => {
+          const binding = socket.data.binding;
+          if (!binding || binding.capacity === 2) throw noSeat();
+          await manager.teams.leave(binding.id, socket, payload);
           ack({ ok: true });
         },
         'No se pudo salir de la mesa. Reintentá.',

@@ -133,8 +133,14 @@ async function ack(peer, event, ...args) {
   return result;
 }
 
-async function join(peer, code, side) {
-  const result = await ack(peer, 'mesa:unirse', { code, v: 2, side });
+async function join(peer, code, capacity, side) {
+  const input =
+    capacity === 2
+      ? { code }
+      : side
+        ? { code, v: 2, intent: 'enter', side }
+        : { code, v: 2, intent: 'resume' };
+  const result = await ack(peer, 'mesa:unirse', input);
   if (peer.snap?.table.code !== code || peer.snap.seq <= result.snapshot.seq)
     peer.snap = result.snapshot;
 }
@@ -288,7 +294,8 @@ async function cohort(
           join(
             peer,
             code,
-            capacity === 2 ? undefined : position % 2 ? 'B' : 'A',
+            capacity,
+            position === 0 ? undefined : position % 2 ? 'B' : 'A',
           ),
         ),
       );
@@ -308,7 +315,7 @@ async function cohort(
         beforeConnect,
       );
       sockets.add(returned.socket);
-      await join(returned, code);
+      await join(returned, code, capacity);
       peers[0] = returned;
       if (publicView(returned.snap) !== publicView(prior))
         throw new LoadFailure('La reconexión alteró el resultado');
