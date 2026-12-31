@@ -383,7 +383,8 @@ async function view(
         const current = player.snapshots.get(code);
         return current && condition(current);
       },
-      { timeout: 12000 },
+      // Las lecturas locales evitan acumular 100 ms por turno durante cientos de jugadas.
+      { timeout: 12000, intervals: [5, 10, 20, 40, 80, 150] },
     )
     .toBe(true);
   return player.snapshots.get(code)!;
