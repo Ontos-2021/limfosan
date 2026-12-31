@@ -12,7 +12,7 @@ import {
   type PlayerId,
 } from '@limfosan/juego-truco';
 import type { Greeting, MatchSnapshot } from '@limfosan/shared';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { tableSessions } from '../auth/sessions.js';
 import type { AppConfig } from '../config.js';
 import {
@@ -93,10 +93,23 @@ export interface ActiveMatch {
   rematchNewCode: string | null;
   clock: DuelClock | null;
   timer: DuelTimer | null;
-  checkStoredGame: boolean;
+  /** Una escritura quedó sin respuesta: hay que releer antes de seguir. */
+  stale: boolean;
   /** Cadena de promesas: serializa comandos por mesa (mutex). */
   chain: Promise<void>;
 }
+
+type StoredDuel = Pick<
+  ActiveMatch,
+  | 'code'
+  | 'status'
+  | 'state'
+  | 'version'
+  | 'result'
+  | 'seats'
+  | 'rematchVotes'
+  | 'rematchNewCode'
+>;
 
 export interface CommandOutcome {
   ok: boolean;
@@ -194,10 +207,10 @@ export class MatchManager {
         );
       }
       const seat: PlayerId = match.seats.has('p0') ? 'p1' : 'p0';
-      await this.db.insert(tableSeats).values({
-        tableId: match.tableId,
-        seat,
-        userId,
+      await this.write(match, async (tx) => {
+        await tx
+          .insert(tableSeats)
+          .values({ tableId: match.tableId, seat, userId });
       });
       match.seats.set(seat, {
         seat,
@@ -224,6 +237,19 @@ export class MatchManager {
   }
 
   private async load(tableId: string): Promise<ActiveMatch> {
+    const match: ActiveMatch = {
+      tableId,
+      ...(await this.readStored(tableId)),
+      clock: null,
+      timer: null,
+      stale: false,
+      chain: Promise.resolve(),
+    };
+    this.matches.set(tableId, match);
+    return match;
+  }
+
+  private async readStored(tableId: string): Promise<StoredDuel> {
     const [row] = await this.db
       .select()
       .from(tables)
@@ -274,21 +300,6 @@ export class MatchManager {
         .limit(1);
       ({ state, version, result } = this.readDuelGame(game, row.status));
     }
-    const match: ActiveMatch = {
-      tableId: row.id,
-      code: row.code,
-      status: row.status as ActiveMatch['status'],
-      state,
-      version,
-      result,
-      seats,
-      rematchVotes: new Set((row.rematchVotes as PlayerId[] | null) ?? []),
-      rematchNewCode: null,
-      clock: null,
-      timer: null,
-      checkStoredGame: false,
-      chain: Promise.resolve(),
-    };
     const [rematchRow] = row.newTableId
       ? await this.db
           .select({ code: tables.code })
@@ -296,9 +307,16 @@ export class MatchManager {
           .where(eq(tables.id, row.newTableId))
           .limit(1)
       : [];
-    match.rematchNewCode = rematchRow?.code ?? null;
-    this.matches.set(tableId, match);
-    return match;
+    return {
+      code: row.code,
+      status: row.status as ActiveMatch['status'],
+      state,
+      version,
+      result,
+      seats,
+      rematchVotes: new Set((row.rematchVotes as PlayerId[] | null) ?? []),
+      rematchNewCode: rematchRow?.code ?? null,
+    };
   }
 
   /* ------------------------- comandos ------------------------- */
@@ -408,8 +426,7 @@ export class MatchManager {
         registered = true;
         if (match.status === 'waiting' && match.seats.size === 2) {
           await this.validatePeers(match);
-          if ([...match.seats.values()].every((member) => member.online))
-            await this.startMatch(match);
+          await this.startIfReady(match);
         }
         const peers = await this.refresh(match, true);
         const peer = peers.get(socketId);
@@ -530,7 +547,7 @@ export class MatchManager {
       if (votes.size >= 2 && match.seats.size >= 2) {
         const members = [...match.seats.values()];
         const seed = randomInt(1, 2147483647);
-        const row = await this.db.transaction(async (tx) => {
+        const row = await this.write(match, async (tx) => {
           const row = await insertTable(tx, {
             hostUserId: members[0].userId,
             status: 'playing',
@@ -548,10 +565,13 @@ export class MatchManager {
             rulesVersion: 'v1',
             seed,
           });
-          await tx
+          const linked = await tx
             .update(tables)
             .set({ newTableId: row.id, rematchVotes: [...votes] })
-            .where(eq(tables.id, tableId));
+            .where(and(eq(tables.id, tableId), isNull(tables.newTableId)))
+            .returning({ id: tables.id });
+          // Nunca se reemplaza una revancha ya creada: se deshace y se relee.
+          if (!linked.length) throw new Error('La revancha ya existe.');
           await bumpMetric(tx, 'tables_created');
           return row;
         });
@@ -560,10 +580,12 @@ export class MatchManager {
         await this.refresh(match, true, row.code);
         return { newCode: row.code };
       }
-      await this.db
-        .update(tables)
-        .set({ rematchVotes: [...votes] })
-        .where(eq(tables.id, tableId));
+      await this.write(match, async (tx) => {
+        await tx
+          .update(tables)
+          .set({ rematchVotes: [...votes] })
+          .where(eq(tables.id, tableId));
+      });
       match.rematchVotes = votes;
       await this.refresh(match, true);
       return { newCode: null };
@@ -705,10 +727,22 @@ export class MatchManager {
       );
   }
 
+  /** Reparte cuando los dos titulares están conectados. */
+  private async startIfReady(match: ActiveMatch): Promise<boolean> {
+    if (
+      match.status !== 'waiting' ||
+      match.seats.size !== 2 ||
+      [...match.seats.values()].some((member) => !member.online)
+    )
+      return false;
+    await this.startMatch(match);
+    return true;
+  }
+
   private async startMatch(match: ActiveMatch): Promise<void> {
     const seed = randomInt(1, 2147483647);
     const state = createMatch(seed);
-    await this.db.transaction(async (tx) => {
+    await this.write(match, async (tx) => {
       await tx.insert(games).values({
         tableId: match.tableId,
         state,
@@ -767,36 +801,38 @@ export class MatchManager {
     return { state, version: game.version, result };
   }
 
-  private async writeGame(
+  private async write<T>(
     match: ActiveMatch,
-    write: (tx: Tx) => Promise<void>,
-  ): Promise<void> {
+    work: (tx: Tx) => Promise<T>,
+  ): Promise<T> {
     try {
-      await this.db.transaction(write);
+      return await this.db.transaction(work);
     } catch (err) {
       // El commit puede haberse aplicado aunque se haya perdido su respuesta.
-      match.checkStoredGame = true;
+      match.stale = true;
       throw err;
     }
   }
 
-  private async restoreCommittedGame(match: ActiveMatch): Promise<boolean> {
-    if (!match.checkStoredGame) return false;
-    const [stored] = await this.db
-      .select({ game: games, status: tables.status })
-      .from(tables)
-      .innerJoin(games, eq(games.tableId, tables.id))
-      .where(eq(tables.id, match.tableId));
+  /** Relee lo guardado tras una escritura incierta. Devuelve si cambió algo. */
+  private async restoreStored(match: ActiveMatch): Promise<boolean> {
+    if (!match.stale) return false;
+    const { seats, ...stored } = await this.readStored(match.tableId);
+    match.stale = false;
+    const moved =
+      stored.version !== match.version || stored.status !== match.status;
+    const joined = [...seats].filter(([seat]) => !match.seats.has(seat));
     if (
-      !stored ||
-      (stored.status !== 'playing' && stored.status !== 'finished')
+      !moved &&
+      !joined.length &&
+      stored.rematchVotes.size === match.rematchVotes.size &&
+      stored.rematchNewCode === match.rematchNewCode
     )
-      throw outdatedTable();
-    const game = this.readDuelGame(stored.game, stored.status);
-    match.checkStoredGame = false;
-    if (game.version === match.version && stored.status === match.status)
       return false;
-    Object.assign(match, game, { status: stored.status, clock: null });
+    // Los titulares ya cargados conservan sus conexiones vivas.
+    for (const [seat, member] of joined) match.seats.set(seat, member);
+    Object.assign(match, stored);
+    if (moved) match.clock = null;
     return true;
   }
 
@@ -811,7 +847,7 @@ export class MatchManager {
     },
   ): Promise<void> {
     const seq = match.version + 1;
-    await this.writeGame(match, async (tx) => {
+    await this.write(match, async (tx) => {
       await tx.insert(gameEvents).values({
         tableId: match.tableId,
         seq,
@@ -910,17 +946,18 @@ export class MatchManager {
           if (this.stopped || match.timer?.handle !== timer) return;
           match.timer = null;
           try {
-            const restored = await this.restoreCommittedGame(match);
+            const restored = await this.restoreStored(match);
             const presence = await this.validatePeers(match);
             if (this.stopped || this.matches.get(match.tableId) !== match)
               return;
+            const started = await this.startIfReady(match);
             this.reconcileClock(match);
             const clock = match.clock;
             if (clock && clock.deadlineAt <= Date.now()) {
               await this.expireDecision(match, clock);
               await this.refresh(match, true);
             } else {
-              this.updateLive(match, presence, retry || restored);
+              this.updateLive(match, presence, retry || restored || started);
             }
           } catch (err) {
             console.error('Error en el reloj del duelo');
@@ -976,7 +1013,7 @@ export class MatchManager {
     reconnects?: number,
   ): Promise<void> {
     const winner = other(seat);
-    await this.writeGame(match, async (tx) => {
+    await this.write(match, async (tx) => {
       if (reconnects !== undefined)
         await this.markJoined(tx, match, seat, reconnects);
       await tx
@@ -1045,8 +1082,7 @@ export class MatchManager {
   private withLock<T>(match: ActiveMatch, fn: () => Promise<T>): Promise<T> {
     return withTableLock(match, async () => {
       try {
-        if (await this.restoreCommittedGame(match))
-          await this.refresh(match, true);
+        if (await this.restoreStored(match)) await this.refresh(match, true);
         return await fn();
       } catch (error) {
         if (!(error instanceof ManagerError))

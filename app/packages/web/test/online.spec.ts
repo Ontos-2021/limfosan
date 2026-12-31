@@ -241,6 +241,69 @@ test('abandono, revancha y mesa nueva entre ambos', async ({ browser }) => {
   }
 });
 
+for (const notice of ['con', 'sin'] as const) {
+  test(`la revancha se recupera ${notice} aviso y al volver por el código anterior`, async ({
+    browser,
+  }) => {
+    const [pageA, pageB] = await twoPages(browser);
+    let upgraded = false;
+    const joins: string[] = [];
+    try {
+      await pageB.routeWebSocket(
+        /\/socket\.io\/.*transport=websocket/,
+        (pageSocket) => {
+          const server = pageSocket.connectToServer();
+          pageSocket.onMessage((message) => {
+            if (message === '5') upgraded = true;
+            if (String(message).includes('"mesa:unirse"'))
+              joins.push(String(message));
+            server.send(message);
+          });
+          server.onMessage((message) => {
+            if (
+              notice === 'con' ||
+              !String(message).includes('"mesa:revancha-lista"')
+            )
+              pageSocket.send(message);
+          });
+        },
+      );
+      const code = await createTable(pageA);
+      await pageB.goto(`/?mesa=${code}`);
+      await expect(selects(pageA).first()).toBeEnabled({ timeout: 15000 });
+      await expect.poll(() => upgraded).toBe(true);
+
+      await pageA.getByRole('button', { name: /^Salir/ }).click();
+      const finB = pageB.getByRole('dialog', { name: 'Fin de la partida' });
+      await expect(finB).toBeVisible({ timeout: 15000 });
+      await pageA.goto(`/?mesa=${code}`);
+      const finA = pageA.getByRole('dialog', { name: 'Fin de la partida' });
+      await finA.getByRole('button', { name: /Pedir revancha/ }).click();
+      await expect(finA.getByText(/Esperando al rival/)).toBeVisible();
+
+      // A se va entre su voto y el último; B queda en la mesa nueva.
+      await pageA.goto('about:blank');
+      await finB.getByRole('button', { name: /Pedir revancha/ }).click();
+      const mesa = (page: Page) => new URL(page.url()).searchParams.get('mesa');
+      await expect.poll(() => mesa(pageB)).not.toBe(code);
+      const next = mesa(pageB)!;
+      await expect(scoreLabel(pageB)).toBeVisible();
+      expect(joins.filter((message) => message.includes(next))).toHaveLength(1);
+
+      // A vuelve por el código anterior y entra a esa misma mesa.
+      await pageA.goto(`/?mesa=${code}`);
+      await expect.poll(() => mesa(pageA)).toBe(next);
+      await expect(selects(pageA).first()).toBeEnabled({ timeout: 15000 });
+      await playFirstCard(pageA);
+      await expect(pageB.locator('.trick.trick-played')).toHaveCount(1, {
+        timeout: 10000,
+      });
+    } finally {
+      await closePages([pageA, pageB]);
+    }
+  });
+}
+
 interface BrowserPlayer {
   context: BrowserContext;
   page: Page;

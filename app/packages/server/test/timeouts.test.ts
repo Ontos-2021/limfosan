@@ -6,7 +6,7 @@ import { ioClient, request, type ClientSocket } from './helpers.js';
 import { createTestStack, type TestStack } from './helpers.js';
 import { cardWeight } from '@limfosan/juego-truco';
 import { eq } from 'drizzle-orm';
-import { gameEvents, games, tableSeats } from '../src/db/index.js';
+import { gameEvents, games, tables, tableSeats } from '../src/db/index.js';
 import { setFlag } from '../src/flags.js';
 import * as teams from './team-fixtures.js';
 
@@ -266,6 +266,188 @@ describe('timeouts de turno y gracia', () => {
     },
   );
 
+  it.each([
+    ['asiento', 'antes'],
+    ['asiento', 'después'],
+    ['reparto', 'antes'],
+    ['reparto', 'después'],
+  ] as const)(
+    'el duelo recupera el %s si se pierde la respuesta %s de confirmar, con un solo reparto',
+    async (step, failure) => {
+      stack = await createTestStack();
+      const db = stack.handle.db;
+      const ca = await guestCookie(stack, 'Inicio A');
+      const cb = await guestCookie(stack, 'Inicio B');
+      const cc = await guestCookie(stack, 'Inicio C');
+      const code = await createTable(stack, ca);
+      const sockets: ClientSocket[] = [];
+      const open = async (cookie: string) => {
+        const socket = await connect(stack!.url, cookie);
+        sockets.push(socket);
+        return socket;
+      };
+      try {
+        const sa = await open(ca);
+        const sb = await open(cb);
+        await emitAck(sa, 'mesa:unirse', { code });
+        let [waiting, last] = [sa, sb];
+        if (step === 'reparto') {
+          // Los dos asientos ya están guardados: el próximo ingreso solo reparte.
+          sa.disconnect();
+          const { id } = await stack.manager.tableByCode(code);
+          const match = await stack.manager.getOrLoad(id);
+          await expect.poll(() => match.seats.get('p0')?.online).toBe(false);
+          expect(
+            (await emitAck<JoinResult>(sb, 'mesa:unirse', { code })).snapshot
+              ?.table.status,
+          ).toBe('waiting');
+          [waiting, last] = [sb, await open(ca)];
+        }
+        const states: MatchSnapshot[] = [];
+        waiting.on('mesa:estado', (snap: MatchSnapshot) => states.push(snap));
+
+        const fault = failNextTransaction(stack, failure === 'después');
+        try {
+          const lost = await emitAck<JoinResult>(last, 'mesa:unirse', { code });
+          expect(lost.ok).toBe(false);
+          expectPrivateError(lost);
+          if (step === 'asiento' && failure === 'después') {
+            const other = await emitAck<JoinResult>(
+              await open(cc),
+              'mesa:unirse',
+              { code },
+            );
+            expect(other.ok).toBe(false);
+            expect(other.error).toContain('dos jugadores');
+          }
+          const back = await emitAck<JoinResult>(last, 'mesa:unirse', { code });
+          expect(back.ok, back.error).toBe(true);
+          expect(back.snapshot?.table.status).toBe('playing');
+          await expect.poll(() => states.at(-1)?.table.status).toBe('playing');
+
+          const seats = await db
+            .select()
+            .from(tableSeats)
+            .orderBy(tableSeats.seat);
+          expect(seats.map(({ seat }) => seat)).toEqual(['p0', 'p1']);
+          expect(new Set(seats.map(({ userId }) => userId)).size).toBe(2);
+          const stored = await db.select().from(games);
+          expect(stored).toHaveLength(1);
+          const { hand } = stored[0].state as {
+            hand: { hands: Record<string, unknown> };
+          };
+          for (const snap of [back.snapshot as MatchSnapshot, states.at(-1)!])
+            expect(snap.hand.myCards).toEqual(hand.hands[snap.me.seat]);
+          fault.expectPrivate();
+        } finally {
+          fault.restore();
+        }
+      } finally {
+        for (const socket of sockets) socket.disconnect();
+      }
+    },
+  );
+
+  it('si el reparto falla antes de guardarse, empieza solo sin que nadie reintente', async () => {
+    stack = await createTestStack();
+    const ca = await guestCookie(stack, 'Solo A');
+    const cb = await guestCookie(stack, 'Solo B');
+    const code = await createTable(stack, ca);
+    const sb = await connect(stack.url, cb);
+    const sa = await connect(stack.url, ca);
+    const states: MatchSnapshot[] = [];
+    sb.on('mesa:estado', (snap: MatchSnapshot) => states.push(snap));
+    try {
+      await emitAck(sb, 'mesa:unirse', { code });
+      const fault = failNextTransaction(stack);
+      try {
+        await emitAck(sa, 'mesa:unirse', { code });
+        await expect.poll(() => states.at(-1)?.table.status).toBe('playing');
+        expect(await stack.handle.db.select().from(games)).toHaveLength(1);
+      } finally {
+        fault.restore();
+      }
+    } finally {
+      sa.disconnect();
+      sb.disconnect();
+    }
+  });
+
+  it.each([
+    ['primer', 'antes de confirmar'],
+    ['primer', 'después de confirmar'],
+    ['último', 'antes de confirmar'],
+    ['último', 'después de confirmar'],
+    ['último', 'al avisar'],
+  ] as const)(
+    'el %s voto de revancha se reintenta tras un error %s sin duplicar la mesa',
+    async (vote, failure) => {
+      stack = await createTestStack();
+      const db = stack.handle.db;
+      const ca = await guestCookie(stack, 'Voto A');
+      const cb = await guestCookie(stack, 'Voto B');
+      const code = await createTable(stack, ca);
+      const sa = await connect(stack.url, ca);
+      const sb = await connect(stack.url, cb);
+      const states = new Map<ClientSocket, MatchSnapshot>();
+      for (const socket of [sa, sb])
+        socket.on('mesa:estado', (snap: MatchSnapshot) => {
+          if (snap.table.code === code) states.set(socket, snap);
+        });
+      try {
+        await emitAck(sa, 'mesa:unirse', { code });
+        await emitAck(sb, 'mesa:unirse', { code });
+        await emitAck(sa, 'mesa:salir');
+        if (vote === 'último')
+          expect(await emitAck<ActionAck>(sa, 'mesa:revancha')).toEqual({
+            ok: true,
+          });
+        const voter = vote === 'primer' ? sa : sb;
+        const fault = failNextTransaction(
+          stack,
+          failure === 'después de confirmar',
+          failure === 'al avisar',
+        );
+        try {
+          const lost = await emitAck<ActionAck>(voter, 'mesa:revancha');
+          expect(lost.ok).toBe(false);
+          expectPrivateError(lost);
+          expect(await emitAck<ActionAck>(voter, 'mesa:revancha')).toEqual({
+            ok: true,
+          });
+          fault.expectPrivate();
+        } finally {
+          fault.restore();
+        }
+
+        const all = await db.select().from(tables);
+        const original = all.find((row) => row.code === code)!;
+        if (vote === 'primer') {
+          expect(all).toHaveLength(1);
+          expect(original.rematchVotes).toEqual(['p0']);
+          expect(original.newTableId).toBeNull();
+          return;
+        }
+        expect(all).toHaveLength(2);
+        expect(await db.select().from(games)).toHaveLength(2);
+        const next = all.find((row) => row.code !== code)!;
+        expect(original.newTableId).toBe(next.id);
+        for (const socket of [sa, sb]) {
+          await expect
+            .poll(() => states.get(socket)?.rematch.newCode)
+            .toBe(next.code);
+          const joined = await emitAck<JoinResult>(socket, 'mesa:unirse', {
+            code: next.code,
+          });
+          expect(joined.snapshot?.table.status).toBe('playing');
+        }
+      } finally {
+        sa.disconnect();
+        sb.disconnect();
+      }
+    },
+  );
+
   it('la cola de socket recupera un saludo sin registrar el error privado de la sesión', async () => {
     stack = await createTestStack();
     const ca = await guestCookie(stack, 'Saludo actor');
@@ -324,7 +506,11 @@ function expectPrivateError(...output: unknown[]) {
   for (const marker of privateMarkers) expect(rendered).not.toContain(marker);
 }
 
-function failNextTransaction(stack: TestStack, afterCommit = false) {
+function failNextTransaction(
+  stack: TestStack,
+  afterCommit = false,
+  onNotify = false,
+) {
   const db = stack.handle.db;
   const real = db.transaction.bind(db);
   const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -335,6 +521,15 @@ function failNextTransaction(stack: TestStack, afterCommit = false) {
   const transaction = vi
     .spyOn(db, 'transaction')
     .mockImplementationOnce(async (work, config) => {
+      if (onNotify) {
+        const value = await real(work, config);
+        // Guardado y confirmado: falla la consulta de destinatarios del aviso.
+        vi.spyOn(db, 'select').mockImplementationOnce(() => {
+          signal();
+          throw privateDatabaseError();
+        });
+        return value;
+      }
       if (afterCommit) {
         await real(work, config);
         signal();
@@ -353,6 +548,7 @@ function failNextTransaction(stack: TestStack, afterCommit = false) {
     expectPrivate: () => expectPrivateError(log.mock.calls),
     restore() {
       transaction.mockRestore();
+      if (vi.isMockFunction(db.select)) vi.mocked(db.select).mockRestore();
       log.mockRestore();
     },
   };

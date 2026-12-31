@@ -98,6 +98,12 @@ export function useOnlineMatch(
             previous.revision > next.revision))
       )
         return;
+      if (next.v === 1 && next.rematch.newCode) {
+        // El estado alcanza para llegar a la revancha aunque se pierda el
+        // aviso; al cambiar de mesa, el aviso posterior ya no coincide.
+        rematchCb.current(next.rematch.newCode);
+        return;
+      }
       latest.current = next;
       setSnapshot(next);
       const expected = pending.current?.expected;
@@ -167,6 +173,7 @@ export function useOnlineMatch(
             ack.snapshot.table.code === current.code
           ) {
             accept(ack.snapshot);
+            if (entry.current !== current) return;
             setConnection('connected');
             setError(null);
             setNeedsSeat(false);
